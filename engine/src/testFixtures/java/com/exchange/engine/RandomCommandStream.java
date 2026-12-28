@@ -10,7 +10,7 @@ import java.util.Random;
  * 시드를 고정했으므로 "무작위"지만 매 실행 같은 스트림이 나온다.
  * 테스트가 간헐적으로만 깨지는 상황(flaky)을 만들지 않으면서도 손으로 못 떠올릴 조합을 훑는다.
  */
-final class RandomCommandStream {
+public final class RandomCommandStream {
 
     private static final String[] USERS = { "alice", "bob", "carol", "dave" };
     private static final long MIN_PRICE = 95_000_000L;
@@ -22,11 +22,11 @@ final class RandomCommandStream {
     private final List<long[]> restingHints = new ArrayList<>();
     private final List<String> restingOwners = new ArrayList<>();
 
-    RandomCommandStream(long seed) {
+    public RandomCommandStream(long seed) {
         this.random = new Random(seed);
     }
 
-    List<Command> generate(int count) {
+    public List<Command> generate(int count) {
         List<Command> stream = new ArrayList<>(count);
         for (int i = 0; i < count; i++) {
             stream.add(next());

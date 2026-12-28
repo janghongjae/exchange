@@ -14,11 +14,17 @@ import com.exchange.trading.application.TradingService;
 import com.exchange.trading.domain.FeePolicy;
 import com.exchange.trading.domain.SymbolRegistry;
 import com.exchange.trading.domain.TradingSymbol;
+import com.exchange.trading.adapter.jdbc.JdbcCheckpointStore;
+import com.exchange.trading.application.JournalConfig;
+import com.exchange.trading.port.CheckpointStore;
 import com.exchange.trading.port.OrderRepository;
+import com.exchange.wal.SyncPolicy;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
 import javax.sql.DataSource;
+import java.nio.file.Path;
 import java.time.Clock;
 import java.util.List;
 
@@ -67,14 +73,34 @@ public class TradingConfiguration {
     }
 
     @Bean
-    public LedgerProjector ledgerProjector(LedgerService ledgerService, OrderRepository orderRepository) {
-        return new LedgerProjector(ledgerService, orderRepository);
+    public CheckpointStore checkpointStore(DataSource dataSource) {
+        return new JdbcCheckpointStore(dataSource);
     }
 
-    /** 심볼마다 엔진 스레드와 투영 스레드가 하나씩 뜬다. 종료 시 함께 닫힌다. */
+    @Bean
+    public LedgerProjector ledgerProjector(LedgerService ledgerService, OrderRepository orderRepository,
+                                           CheckpointStore checkpointStore, DataSource dataSource) {
+        return new LedgerProjector(ledgerService, orderRepository, checkpointStore, dataSource);
+    }
+
+    @Bean
+    public JournalConfig journalConfig(
+            @Value("${exchange.journal.directory:./data/journal}") String directory,
+            @Value("${exchange.journal.sync-policy:ALWAYS}") SyncPolicy syncPolicy,
+            @Value("${exchange.journal.snapshot-every-commands:1000}") int snapshotEvery) {
+        return new JournalConfig(Path.of(directory), syncPolicy, snapshotEvery);
+    }
+
+    /**
+     * 심볼마다 엔진 스레드·투영 스레드·저널 파일이 하나씩 생긴다.
+     * <p>
+     * 이 빈을 만드는 동안 저널을 재생해 호가창을 복원한다. 기동이 끝나면
+     * 죽기 직전의 상태가 그대로 서 있다.
+     */
     @Bean(destroyMethod = "close")
-    public EngineRegistry engineRegistry(SymbolRegistry symbols, LedgerProjector projector) {
-        return new EngineRegistry(symbols, projector);
+    public EngineRegistry engineRegistry(SymbolRegistry symbols, LedgerProjector projector,
+                                         JournalConfig journalConfig) {
+        return new EngineRegistry(symbols, projector, journalConfig);
     }
 
     @Bean

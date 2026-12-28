@@ -3,15 +3,20 @@ package com.exchange.trading.application;
 import com.exchange.engine.BookDepth;
 import com.exchange.engine.Command;
 import com.exchange.engine.EngineEvent;
+import com.exchange.engine.EngineSnapshot;
 import com.exchange.engine.MatchingEngine;
 import com.exchange.trading.domain.TradingSymbol;
+import com.exchange.wal.RecoveredState;
+import com.exchange.wal.SymbolJournal;
 
-import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.function.LongFunction;
 
 /**
@@ -19,59 +24,135 @@ import java.util.function.LongFunction;
  *
  * <pre>
  *   호출 스레드 ──submit──▶ [엔진 스레드] ──이벤트──▶ [투영 스레드] ──▶ 원장·주문 저장소
- *        ▲                                                      │
- *        └──────────────────── 투영까지 끝나면 반환 ─────────────────┘
+ *        ▲                      │                                    │
+ *        │                      ▼                                    │
+ *        │                    WAL(디스크)                              │
+ *        └──────────────────── 투영까지 끝나면 반환 ─────────────────────┘
  * </pre>
  *
+ * <h2>WAL 을 먼저 적는 이유</h2>
+ * 명령은 <b>엔진에 적용하기 전에</b> 디스크에 적힌다.
+ * 적고 나서 죽으면 재생이 그 명령을 다시 처리하고, 적기 전에 죽으면 없었던 일이 된다.
+ * 어느 쪽이든 "응답은 줬는데 기록은 없는" 상태가 생기지 않는다.
+ *
  * <h2>왜 투영을 별도 스레드로 분리했는가</h2>
- * 처음에는 호출 스레드가 직접 투영했다. 그러자 <b>엔진 처리 순서와 원장 반영 순서가 어긋났다</b>.
+ * 처음에는 호출 스레드가 직접 투영했고, 그 결과 <b>엔진 처리 순서와 원장 반영 순서가 어긋났다</b>.
  * 체결(시퀀스 10)과 취소(시퀀스 11)가 서로 다른 스레드에서 투영되면서 취소가 먼저 반영되면,
  * 아직 정산되지 않은 체결분까지 잠금 해제 대상이 되어 돈이 두 번 풀렸다.
- * <p>
- * 투영 작업을 <b>엔진 스레드가 순서대로 큐에 넣고</b> 단일 스레드가 꺼내 처리하면,
- * 큐 적재 순서 = 시퀀스 순서 = 원장 반영 순서가 정의상 보장된다.
- * <p>
- * 엔진 스레드는 여전히 DB 를 건드리지 않는다. 메모리만 만진다는 엔진의 전제(ADR-0001)가 유지된다.
+ * 엔진 스레드가 순서대로 큐에 넣고 단일 스레드가 꺼내면, 적재 순서 = 시퀀스 순서 = 반영 순서가 된다.
  *
- * <h2>시퀀스를 엔진 스레드에서 매기는 이유</h2>
- * 호출 스레드가 미리 번호를 받아 가면 발급 순서와 도착 순서가 달라질 수 있다.
- * 번호 발급을 엔진 스레드 안에 두면 발급 순서와 처리 순서가 정의상 같아진다.
+ * <h2>스냅샷과 WAL 비우기</h2>
+ * 스냅샷을 뜬 뒤 WAL 을 비우는데, 그 전에 <b>투영이 그 시퀀스까지 따라오기를 기다린다</b>.
+ * 기다리지 않고 비우면, 아직 원장에 반영되지 않은 명령이 WAL 에서 사라져 영영 복구할 수 없다.
  */
 public final class SymbolEngine implements AutoCloseable {
 
     private final TradingSymbol symbol;
-    private final MatchingEngine engine;
     private final EventProjection projection;
+    private final SymbolJournal journal;
+    private final int snapshotEveryCommands;
     private final ExecutorService engineThread;
-    private final ExecutorService projectionThread;
+    private final ThreadPoolExecutor projectionThread;
 
-    /** 엔진 스레드에서만 접근하므로 동기화하지 않는다. */
+    /** 아래 세 필드는 엔진 스레드에서만 접근한다. */
+    private MatchingEngine engine;
     private long sequence;
+    private int commandsSinceSnapshot;
 
-    public SymbolEngine(TradingSymbol symbol, EventProjection projection) {
+    private final RecoveredState recovered;
+
+    public SymbolEngine(TradingSymbol symbol, EventProjection projection,
+                        SymbolJournal journal, int snapshotEveryCommands) {
         this.symbol = symbol;
-        this.engine = new MatchingEngine(symbol.engine());
         this.projection = projection;
+        this.journal = journal;
+        this.snapshotEveryCommands = snapshotEveryCommands;
         this.engineThread = singleThread("engine-" + symbol.id());
         this.projectionThread = singleThread("projector-" + symbol.id());
+        this.recovered = recover();
+    }
+
+    /** 기동 시 디스크에서 읽어 낸 내용. 로그·점검용이다. */
+    public RecoveredState recoveredState() {
+        return recovered;
     }
 
     /**
-     * 명령을 엔진에 넣고, 그 결과가 원장까지 반영된 뒤에 돌아온다.
+     * 저널에서 엔진을 되살린다.
+     * <p>
+     * 재생된 명령도 똑같이 투영 스레드를 거친다. 투영기가 체크포인트 이하의 명령을 건너뛰므로
+     * 이미 원장에 반영된 것은 다시 반영되지 않고, 반영되지 못한 꼬리만 마저 처리된다.
+     */
+    private RecoveredState recover() {
+        return await(engineThread.submit(() -> {
+            RecoveredState state = journal.recover();
+
+            engine = state.findSnapshot()
+                    .map(snapshot -> MatchingEngine.restoredFrom(symbol.engine(), snapshot))
+                    .orElseGet(() -> new MatchingEngine(symbol.engine()));
+
+            Future<?> lastProjection = null;
+            for (Command command : state.commands()) {
+                List<EngineEvent> events = engine.apply(command);
+                lastProjection = projectionThread.submit(
+                        () -> projection.project(symbol, command, events));
+            }
+            sequence = engine.lastSequence();
+            if (lastProjection != null) {
+                await(lastProjection);
+            }
+            return state;
+        }));
+    }
+
+    /**
+     * 명령을 WAL 에 적고, 엔진에 넣고, 원장까지 반영한 뒤에 돌아온다.
      *
-     * @param at             이 명령의 처리 시각. 원장 분개에 그대로 쓰인다.
      * @param commandFactory 엔진이 매긴 시퀀스를 받아 명령을 완성하는 함수
      */
-    public List<EngineEvent> submit(Instant at, LongFunction<Command> commandFactory) {
+    public List<EngineEvent> submit(LongFunction<Command> commandFactory) {
         Future<Future<List<EngineEvent>>> pipeline = engineThread.submit(() -> {
-            List<EngineEvent> events = engine.apply(commandFactory.apply(++sequence));
-            // 엔진 스레드가 순서대로 제출하므로 투영 순서도 시퀀스 순서가 된다.
-            return projectionThread.submit(() -> {
-                projection.project(symbol, events, at);
+            Command command = commandFactory.apply(sequence + 1);
+
+            // 먼저 적는다. 이 줄이 돌아온 뒤에는 명령이 디스크에 있다.
+            journal.append(command);
+            sequence = command.sequence();
+
+            List<EngineEvent> events = engine.apply(command);
+            Future<List<EngineEvent>> projected = projectionThread.submit(() -> {
+                projection.project(symbol, command, events);
                 return events;
             });
+
+            maybeSnapshot();
+            return projected;
         });
         return await(await(pipeline));
+    }
+
+    /** 엔진 스레드에서만 호출된다. */
+    private void maybeSnapshot() {
+        if (++commandsSinceSnapshot < snapshotEveryCommands) {
+            return;
+        }
+        commandsSinceSnapshot = 0;
+
+        EngineSnapshot snapshot = engine.snapshot();
+        // 이 시점까지의 투영 작업은 모두 큐에 들어가 있다. 빈 작업 하나를 넣고 기다리면
+        // 그 앞의 투영이 전부 끝났다는 뜻이 된다. WAL 을 비워도 잃을 것이 없다.
+        await(projectionThread.submit(() -> null));
+        journal.snapshot(snapshot);
+    }
+
+    /** 운영·테스트에서 강제로 스냅샷을 뜬다. */
+    public void snapshotNow() {
+        await(engineThread.submit(() -> {
+            commandsSinceSnapshot = 0;
+            EngineSnapshot snapshot = engine.snapshot();
+            await(projectionThread.submit(() -> null));
+            journal.snapshot(snapshot);
+            return null;
+        }));
     }
 
     public BookDepth depth(int maxLevels) {
@@ -79,15 +160,20 @@ public final class SymbolEngine implements AutoCloseable {
     }
 
     public int restingOrderCount() {
-        return await(engineThread.submit(engine::restingOrderCount));
+        return await(engineThread.submit(() -> engine.restingOrderCount()));
+    }
+
+    public long lastSequence() {
+        return await(engineThread.submit(() -> sequence));
     }
 
     public TradingSymbol symbol() {
         return symbol;
     }
 
-    private ExecutorService singleThread(String name) {
-        return Executors.newSingleThreadExecutor(runnable -> {
+    private ThreadPoolExecutor singleThread(String name) {
+        return new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
+                new LinkedBlockingQueue<>(), runnable -> {
             Thread thread = new Thread(runnable, name);
             thread.setDaemon(true);
             return thread;
@@ -100,6 +186,8 @@ public final class SymbolEngine implements AutoCloseable {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("처리가 중단되었습니다: " + symbol.id(), e);
+        } catch (java.util.concurrent.CancellationException e) {
+            throw new IllegalStateException("처리가 취소되었습니다(급사): " + symbol.id(), e);
         } catch (ExecutionException e) {
             Throwable cause = e.getCause();
             if (cause instanceof RuntimeException runtime) {
@@ -112,9 +200,38 @@ public final class SymbolEngine implements AutoCloseable {
         }
     }
 
+    /** 정상 종료. 큐에 남은 투영 작업을 끝낸 뒤 닫는다. */
     @Override
     public void close() {
+        engineThread.shutdown();
+        projectionThread.shutdown();
+        journal.close();
+    }
+
+    /**
+     * 프로세스가 갑자기 죽은 것처럼 멈춘다. <b>큐에 남아 있던 투영 작업은 버려진다.</b>
+     * <p>
+     * 장애 주입 테스트를 위해 있다. 정상 종료는 {@link #close()} 다.
+     * 이 경로로 멈춰도 복구가 상태를 되살릴 수 있어야 하며,
+     * 그것이 WAL 과 체크포인트가 존재하는 이유다.
+     */
+    public void halt() {
+        // 엔진 스레드는 메모리와 WAL 만 만지므로 인터럽트해도 바깥에 영향이 없다.
         engineThread.shutdownNow();
-        projectionThread.shutdownNow();
+
+        // 투영 스레드는 다르다. DB 트랜잭션 도중에 인터럽트하면 커넥션이 잠금을 쥔 채 남아
+        // 다른 스레드가 영원히 기다린다. 실제 프로세스 죽음에서는 커넥션이 끊겨 DB 가 롤백하지만,
+        // 같은 JVM 안에서는 그런 일이 일어나지 않는다.
+        // 그래서 실행 중인 반영은 끝까지 두고, 아직 시작하지 않은 것만 버린다.
+        // 복구가 메워야 할 "반영되지 못한 꼬리"는 이것으로 충분히 만들어진다.
+        List<Runnable> pending = new ArrayList<>();
+        projectionThread.getQueue().drainTo(pending);
+        for (Runnable task : pending) {
+            if (task instanceof Future<?> future) {
+                future.cancel(false);
+            }
+        }
+        projectionThread.shutdown();
+        journal.close();
     }
 }

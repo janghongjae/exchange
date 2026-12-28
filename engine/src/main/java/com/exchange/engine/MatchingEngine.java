@@ -34,6 +34,33 @@ public final class MatchingEngine {
     }
 
     /**
+     * 스냅샷에서 엔진을 되살린다. 복원된 엔진은 스냅샷을 뜬 시점의 엔진과 구별되지 않는다.
+     * <p>
+     * 주문을 스냅샷에 담긴 순서대로 다시 넣는다. 그 순서가 곧 체결 우선순위이므로
+     * 가격-시간 우선순위가 그대로 살아난다.
+     */
+    public static MatchingEngine restoredFrom(Symbol symbol, EngineSnapshot snapshot) {
+        if (!symbol.id().equals(snapshot.symbolId())) {
+            throw new IllegalArgumentException("다른 심볼의 스냅샷입니다: %s != %s"
+                    .formatted(symbol.id(), snapshot.symbolId()));
+        }
+        MatchingEngine engine = new MatchingEngine(symbol);
+        for (EngineSnapshot.RestingOrderState state : snapshot.orders()) {
+            engine.book.register(new RestingOrder(state.orderId(), state.clientOrderId(),
+                    state.userId(), state.side(), state.price(), state.quantity(),
+                    state.remaining(), state.sequence()));
+        }
+        engine.lastSequence = snapshot.lastSequence();
+        engine.nextTradeId = snapshot.nextTradeId();
+        return engine;
+    }
+
+    /** 현재 상태를 통째로 내보낸다. 엔진 스레드에서만 호출해야 한다. */
+    public EngineSnapshot snapshot() {
+        return new EngineSnapshot(symbol.id(), lastSequence, nextTradeId, book.exportOrders());
+    }
+
+    /**
      * 명령 하나를 처리하고 그로 인해 발생한 이벤트를 순서대로 돌려준다.
      *
      * @throws IllegalStateException 명령 시퀀스가 단조 증가하지 않으면.

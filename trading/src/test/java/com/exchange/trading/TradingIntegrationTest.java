@@ -18,16 +18,24 @@ import com.exchange.trading.application.EngineRegistry;
 import com.exchange.trading.application.LedgerProjector;
 import com.exchange.trading.application.OrderResult;
 import com.exchange.trading.application.PlaceOrderCommand;
+import com.exchange.trading.application.TradingReconciliation;
 import com.exchange.trading.application.TradingService;
 import com.exchange.trading.domain.FeePolicy;
 import com.exchange.trading.domain.SymbolRegistry;
 import com.exchange.trading.domain.TradingSymbol;
+import com.exchange.trading.adapter.jdbc.JdbcCheckpointStore;
+import com.exchange.trading.application.EventProjection;
+import com.exchange.trading.application.JournalConfig;
+import com.exchange.trading.port.CheckpointStore;
 import com.exchange.trading.port.OrderRecord;
 import com.exchange.trading.port.OrderRepository;
+import com.exchange.wal.SyncPolicy;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.io.TempDir;
 
 import javax.sql.DataSource;
+import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
@@ -49,8 +57,14 @@ public abstract class TradingIntegrationTest {
     protected LedgerService ledger;
     protected ReconciliationService reconciliation;
     protected OrderRepository orders;
+    protected CheckpointStore checkpoints;
     protected EngineRegistry engines;
     protected TradingService trading;
+    protected TradingReconciliation crossCheck;
+
+    /** WAL 과 스냅샷이 놓이는 곳. 재시작 테스트는 같은 디렉터리로 다시 연다. */
+    @TempDir
+    protected Path journalDirectory;
 
     private final AtomicInteger clientOrderSequence = new AtomicInteger();
 
@@ -63,16 +77,48 @@ public abstract class TradingIntegrationTest {
         ledger = new LedgerService(ledgerRepository);
         reconciliation = new ReconciliationService(ledgerRepository);
         orders = new JdbcOrderRepository(dataSource);
+        checkpoints = new JdbcCheckpointStore(dataSource);
 
-        SymbolRegistry symbols = new SymbolRegistry(List.of(KRW_BTC));
-        engines = new EngineRegistry(symbols, new LedgerProjector(ledger, orders));
-        trading = new TradingService(symbols, engines, orders, ledger,
-                Clock.fixed(Instant.parse("2026-12-28T09:00:00Z"), ZoneOffset.UTC));
+        startTradingStack(newProjector());
     }
 
     @AfterEach
     void tearDownTrading() {
         engines.close();
+    }
+
+    protected LedgerProjector newProjector() {
+        return new LedgerProjector(ledger, orders, checkpoints, dataSource);
+    }
+
+    /** 같은 저널 디렉터리 위에 엔진을 세운다. 재시작은 이것을 다시 부르는 것이다. */
+    protected void startTradingStack(EventProjection projection) {
+        SymbolRegistry symbols = new SymbolRegistry(List.of(KRW_BTC));
+        engines = new EngineRegistry(symbols, projection,
+                new JournalConfig(journalDirectory, SyncPolicy.ALWAYS, snapshotEveryCommands()));
+        trading = new TradingService(symbols, engines, orders, ledger,
+                Clock.fixed(Instant.parse("2026-12-28T09:00:00Z"), ZoneOffset.UTC));
+        crossCheck = new TradingReconciliation(symbols, engines, orders);
+    }
+
+    /** 하위 테스트가 스냅샷 주기를 바꿀 수 있게 한다. */
+    protected int snapshotEveryCommands() {
+        return 1_000;
+    }
+
+    /**
+     * 프로세스가 죽었다가 다시 뜬 상황을 만든다.
+     * 메모리에 있던 엔진 상태를 전부 버리고 저널만으로 다시 세운다.
+     */
+    protected void restart() {
+        engines.halt();
+        startTradingStack(newProjector());
+    }
+
+    /** 죽는 과정에서 스냅샷도 못 뜬 경우. 저널 파일은 그대로 두고 메모리만 버린다. */
+    protected void crashAndRestart(EventProjection projectionAfterRestart) {
+        engines.halt();
+        startTradingStack(projectionAfterRestart);
     }
 
     // --- 준비 ---
@@ -152,6 +198,15 @@ public abstract class TradingIntegrationTest {
                     .as("%s 의 BTC 가 잠긴 채 남아 있다", user)
                     .isEqualTo(Money.zero(Assets.BTC));
         }
+    }
+
+    /**
+     * 엔진 호가창과 주문 저장소가 같은 이야기를 하는지 본다.
+     * 반영되지 못하고 사라진 이벤트가 있으면 여기서 드러난다.
+     */
+    protected void assertEngineMatchesOrderStore() {
+        var report = crossCheck.verify(KRW_BTC.id());
+        org.assertj.core.api.Assertions.assertThat(report.isClean()).as(report.describe()).isTrue();
     }
 
     protected OrderRecord reload(long orderId) {

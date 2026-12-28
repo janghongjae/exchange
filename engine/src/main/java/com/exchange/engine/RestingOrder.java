@@ -20,6 +20,12 @@ final class RestingOrder {
 
     RestingOrder(long orderId, String clientOrderId, String userId, Side side,
                  long price, long quantity, long sequence) {
+        this(orderId, clientOrderId, userId, side, price, quantity, quantity, sequence);
+    }
+
+    /** 스냅샷 복원용. 잔량을 직접 지정한다. */
+    RestingOrder(long orderId, String clientOrderId, String userId, Side side,
+                 long price, long quantity, long remaining, long sequence) {
         this.orderId = orderId;
         this.clientOrderId = clientOrderId;
         this.userId = userId;
@@ -27,7 +33,7 @@ final class RestingOrder {
         this.price = price;
         this.quantity = quantity;
         this.sequence = sequence;
-        this.remaining = quantity;
+        this.remaining = remaining;
     }
 
     void reduce(long amount) {

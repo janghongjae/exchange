@@ -11,6 +11,14 @@ spring:
     enabled: true
     locations: classpath:db/migration
 
+exchange:
+  journal:
+    # WAL 과 스냅샷이 놓이는 곳. 이 디렉터리를 잃으면 호가창을 복구할 수 없다.
+    directory: ${JOURNAL_DIR:./data/journal}
+    # 운영은 ALWAYS. 레코드마다 fsync 해야 전원 장애에도 주문이 살아남는다.
+    sync-policy: ${JOURNAL_SYNC:ALWAYS}
+    snapshot-every-commands: ${JOURNAL_SNAPSHOT_EVERY:1000}
+
 server:
   port: ${PORT:8080}
 

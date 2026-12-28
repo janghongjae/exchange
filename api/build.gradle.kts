@@ -8,6 +8,7 @@ dependencies {
     implementation(project(":engine"))
     implementation(project(":ledger"))
     implementation(project(":trading"))
+    implementation(project(":wal"))
 
     implementation("org.springframework.boot:spring-boot-starter-web")
     implementation("org.springframework.boot:spring-boot-starter-jdbc")

@@ -3,6 +3,7 @@ package com.exchange.engine;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
@@ -77,6 +78,26 @@ final class OrderBook {
 
     int restingOrderCount() {
         return byOrderId.size();
+    }
+
+    /**
+     * 호가창의 모든 주문을 체결 우선순위 순서로 내보낸다.
+     * 이 순서 그대로 다시 넣으면 가격-시간 우선순위가 정확히 복원된다.
+     */
+    List<EngineSnapshot.RestingOrderState> exportOrders() {
+        List<EngineSnapshot.RestingOrderState> exported = new ArrayList<>(byOrderId.size());
+        for (NavigableMap<Long, PriceLevel> levels : List.of(bids, asks)) {
+            for (PriceLevel level : levels.values()) {
+                Iterator<RestingOrder> iterator = level.iterator();
+                while (iterator.hasNext()) {
+                    RestingOrder order = iterator.next();
+                    exported.add(new EngineSnapshot.RestingOrderState(
+                            order.orderId(), order.clientOrderId(), order.userId(), order.side(),
+                            order.price(), order.quantity(), order.remaining(), order.sequence()));
+                }
+            }
+        }
+        return exported;
     }
 
     BookDepth depth(int maxLevels) {

@@ -1,18 +1,30 @@
 package com.exchange.trading.application;
 
+import com.exchange.engine.Command;
 import com.exchange.engine.EngineEvent;
 import com.exchange.engine.Side;
 import com.exchange.ledger.application.LedgerService;
 import com.exchange.ledger.application.TradeSettlement;
+import com.exchange.ledger.domain.AccountKey;
+import com.exchange.ledger.domain.Asset;
 import com.exchange.ledger.domain.Money;
+import com.exchange.ledger.port.LedgerRepository;
 import com.exchange.trading.domain.OrderRejectReason;
 import com.exchange.trading.domain.OrderStatus;
 import com.exchange.trading.domain.TradingSymbol;
+import com.exchange.trading.port.CheckpointStore;
 import com.exchange.trading.port.OrderRecord;
 import com.exchange.trading.port.OrderRepository;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
+import javax.sql.DataSource;
 import java.time.Instant;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 /**
  * 엔진 이벤트를 원장 분개와 주문 상태로 옮긴다. 엔진과 원장이 만나는 유일한 지점이다.
@@ -21,37 +33,116 @@ import java.util.List;
  * 엔진(메모리)과 원장(PostgreSQL)은 서로 다른 저장소라 하나의 트랜잭션으로 묶을 수 없다.
  * 대신 두 가지 성질로 정합성을 확보한다.
  * <ul>
- *   <li><b>자금을 먼저 잠근다.</b> 주문이 엔진에 들어가기 전에 원장에서 잠금이 끝나 있다.
- *       따라서 체결이 일어난 시점에 그 체결에 필요한 돈은 이미 확보되어 있다.</li>
- *   <li><b>모든 원장 기록이 멱등이다.</b> 체결은 {@code 심볼:체결번호}, 잠금 해제는 주문 id 를
- *       참조 키로 쓴다. 같은 이벤트를 몇 번 흘려도 원장은 한 번만 움직인다.</li>
+ *   <li><b>자금을 먼저 잠근다.</b> 체결이 일어난 시점에 필요한 돈은 이미 확보되어 있다.</li>
+ *   <li><b>모든 원장 기록이 멱등이다.</b> 같은 이벤트를 몇 번 흘려도 원장은 한 번만 움직인다.</li>
  * </ul>
- * 덕분에 실패 시 되돌리는 대신 <b>그냥 다시 흘리면 된다</b>.
  *
- * <h2>잠금 잔액</h2>
- * 지정가 매수는 지정가 기준으로 자금을 잠그지만 체결은 그보다 싼 maker 가격에 일어날 수 있다.
- * 그 차액은 주문이 끝나는 순간 {@link #releaseResidual} 이 사용자에게 돌려준다.
- * 이 처리를 빠뜨리면 사용자 돈이 영원히 잠긴 채 남는다.
+ * <h2>명령 하나 = 트랜잭션 하나</h2>
+ * 한 명령에서 나온 모든 이벤트의 반영과 체크포인트 전진을 <b>하나의 DB 트랜잭션</b>에 담는다.
+ * 원장 분개는 참조 키로 멱등이지만 주문의 체결 수량은 "더하기"라서,
+ * "반영은 됐는데 체크포인트는 안 올라간" 상태로 재생하면 수량이 두 배가 된다.
+ * 둘을 원자적으로 묶어 그 상태 자체를 없앴다.
+ * <p>
+ * 재생 시 체크포인트 이하의 명령은 통째로 건너뛴다. 덕분에 <b>재생이 몇 번 일어나도 결과가 같다</b>.
+ *
+ * <h2>순서</h2>
+ * 이 클래스는 호출 순서가 곧 엔진의 시퀀스 순서라는 전제 위에 있다.
+ * 체결보다 취소가 먼저 반영되면 아직 정산되지 않은 자금까지 잠금 해제 대상이 된다.
+ * 그 순서는 {@link SymbolEngine} 의 단일 투영 스레드가 보장한다.
  */
 public final class LedgerProjector implements EventProjection {
 
     private final LedgerService ledger;
+    private final LedgerRepository ledgerRepository;
     private final OrderRepository orders;
+    private final CheckpointStore checkpoints;
+    private final TransactionTemplate transaction;
 
-    public LedgerProjector(LedgerService ledger, OrderRepository orders) {
+    /** 투영 스레드만 읽고 쓰므로 동기화하지 않는다. DB 왕복을 줄이기 위한 캐시다. */
+    private final Map<String, Long> projectedSequences = new HashMap<>();
+
+    public LedgerProjector(LedgerService ledger, OrderRepository orders,
+                           CheckpointStore checkpoints, DataSource dataSource) {
         this.ledger = ledger;
+        this.ledgerRepository = ledger.repository();
         this.orders = orders;
+        this.checkpoints = checkpoints;
+        this.transaction = new TransactionTemplate(new DataSourceTransactionManager(dataSource));
     }
 
     @Override
-    public void project(TradingSymbol symbol, List<EngineEvent> events, Instant at) {
+    public void project(TradingSymbol symbol, Command command, List<EngineEvent> events) {
+        long alreadyProjected = projectedSequences.computeIfAbsent(
+                symbol.id(), checkpoints::projectedSequence);
+        if (command.sequence() <= alreadyProjected) {
+            // 재생 중이고 이 명령은 이미 반영이 끝났다.
+            return;
+        }
+
+        Instant at = Timestamps.toInstant(command.timestamp());
+
+        // 트랜잭션 밖에서 계정을 먼저 만들어 둔다. 트랜잭션이 롤백될 때
+        // 존재하지 않는 계정 id 가 캐시에 남는 것을 막기 위해서다.
+        List<Long> accountIds = ledgerRepository.ensureAccounts(accountsTouchedBy(symbol, events));
+
+        transaction.executeWithoutResult(status -> {
+            // 이 트랜잭션이 건드릴 잔고 행을 전부 오름차순으로 먼저 잠근다.
+            // 분개마다 잠그면 누적되는 잠금 순서가 보장되지 않아 교착이 난다. 실제로 났었다.
+            ledgerRepository.lockBalances(accountIds);
+
+            for (EngineEvent event : events) {
+                apply(symbol, event, at);
+            }
+            checkpoints.advance(symbol.id(), command.sequence());
+        });
+        projectedSequences.put(symbol.id(), command.sequence());
+    }
+
+    /**
+     * 이 명령이 건드릴 수 있는 모든 계정.
+     * <p>
+     * 실제로 움직이는 계정보다 넓게 잡는다. 관여하는 사용자의 두 자산에 대해
+     * 가용·잠금 계정을 모두 포함한다. 정확히 좁히려다 하나라도 빠뜨리면,
+     * 트랜잭션 도중에 잠기지 않은 행을 새로 잠그게 되어 순서 보장이 깨진다.
+     * 조금 넓게 잡는 쪽이 안전하다.
+     */
+    private Set<AccountKey> accountsTouchedBy(TradingSymbol symbol, List<EngineEvent> events) {
+        Set<AccountKey> keys = new LinkedHashSet<>();
         for (EngineEvent event : events) {
             switch (event) {
-                case EngineEvent.OrderAccepted accepted -> orders.markOpen(accepted.orderId(), accepted.sequence());
-                case EngineEvent.OrderRejected rejected -> onRejected(rejected, at);
-                case EngineEvent.TradeExecuted trade -> onTrade(symbol, trade, at);
-                case EngineEvent.OrderCanceled canceled -> onCanceled(canceled, at);
+                case EngineEvent.TradeExecuted trade -> {
+                    addUserAccounts(keys, symbol, trade.takerUserId());
+                    addUserAccounts(keys, symbol, trade.makerUserId());
+                    keys.add(AccountKey.feeIncome(symbol.base()));
+                    keys.add(AccountKey.feeIncome(symbol.quote()));
+                }
+                case EngineEvent.OrderCanceled canceled ->
+                        orders.find(canceled.orderId())
+                                .ifPresent(order -> addUserAccounts(keys, symbol, order.userId()));
+                case EngineEvent.OrderRejected rejected ->
+                        orders.find(rejected.orderId())
+                                .ifPresent(order -> addUserAccounts(keys, symbol, order.userId()));
+                case EngineEvent.OrderAccepted ignored -> {
+                    // 접수만으로는 원장이 움직이지 않는다.
+                }
             }
+        }
+        return keys;
+    }
+
+    private void addUserAccounts(Set<AccountKey> keys, TradingSymbol symbol, String userId) {
+        for (Asset asset : List.of(symbol.base(), symbol.quote())) {
+            keys.add(AccountKey.userAvailable(userId, asset));
+            keys.add(AccountKey.userLocked(userId, asset));
+        }
+    }
+
+    private void apply(TradingSymbol symbol, EngineEvent event, Instant at) {
+        switch (event) {
+            case EngineEvent.OrderAccepted accepted -> orders.markOpen(accepted.orderId(), accepted.sequence());
+            case EngineEvent.OrderRejected rejected -> onRejected(rejected, at);
+            case EngineEvent.TradeExecuted trade -> onTrade(symbol, trade, at);
+            case EngineEvent.OrderCanceled canceled -> onCanceled(canceled, at);
         }
     }
 

@@ -91,6 +91,14 @@ public class JdbcOrderRepository implements OrderRepository {
     }
 
     @Override
+    public List<OrderRecord> findResting(String symbolId) {
+        return jdbc.sql(SELECT + " WHERE symbol_id = ? AND status IN ('OPEN', 'PARTIALLY_FILLED') ORDER BY id")
+                .param(symbolId)
+                .query(MAPPER)
+                .list();
+    }
+
+    @Override
     public void markOpen(long orderId, long sequence) {
         jdbc.sql("""
                         UPDATE orders SET status = 'OPEN', sequence = ?, updated_at = now()

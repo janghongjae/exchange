@@ -22,6 +22,9 @@ public interface OrderRepository {
 
     List<OrderRecord> findByUser(String userId, int limit);
 
+    /** 호가창에 남아 있어야 할 주문들. 엔진과의 교차 대사에 쓴다. */
+    List<OrderRecord> findResting(String symbolId);
+
     /** 엔진이 접수했다. */
     void markOpen(long orderId, long sequence);
 

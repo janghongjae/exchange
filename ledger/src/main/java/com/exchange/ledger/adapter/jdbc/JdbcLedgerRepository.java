@@ -26,6 +26,7 @@ import java.math.BigDecimal;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -99,6 +100,26 @@ public class JdbcLedgerRepository implements LedgerRepository {
                 .update();
 
         return id;
+    }
+
+    @Override
+    public List<Long> ensureAccounts(Collection<AccountKey> keys) {
+        List<Long> ids = new ArrayList<>(keys.size());
+        for (AccountKey key : keys) {
+            ids.add(ensureAccount(key));
+        }
+        ids.sort(Comparator.naturalOrder());
+        return ids;
+    }
+
+    @Override
+    public void lockBalances(List<Long> accountIdsAscending) {
+        for (Long accountId : accountIdsAscending) {
+            jdbc.sql("SELECT balance FROM balances WHERE account_id = ? FOR UPDATE")
+                    .param(accountId)
+                    .query(BigDecimal.class)
+                    .single();
+        }
     }
 
     @Override

@@ -3,16 +3,16 @@
 모의 거래소. 체결은 메모리에서 빠르게, 정합성은 원장에서 엄격하게 — 실제 거래소가 쓰는 구조를 따른다.
 
 ```
-REST 주문 ─→ [명령 큐] ─→ WAL append (seq 부여)
-                              │
-                              ↓
-                   [매칭 엔진] 심볼당 단일 스레드, 인메모리, 락 없음
-                              │
-                 ┌────────────┴────────────┐
-                 ↓                         ↓
-        체결 이벤트 스트림            오더북 델타
-                 ↓                         ↓
-        [원장] PostgreSQL 복식부기   WebSocket 브로드캐스트
+REST 주문 ─→ [엔진 스레드] ─→ WAL append (fsync) ─→ 매칭
+                  │                                  │
+                  │                        ┌─────────┴─────────┐
+                  │                        ↓                   ↓
+                  │                 체결 이벤트 스트림      오더북 델타
+                  │                        ↓                   ↓
+                  │              [투영 스레드] 순서 보장    WebSocket (W5)
+                  │                        ↓
+                  └── 주기적 스냅샷 ──▶  [원장] PostgreSQL 복식부기
+                                        + 투영 체크포인트
 ```
 
 ## 현재 상태
@@ -21,6 +21,7 @@ REST 주문 ─→ [명령 큐] ─→ WAL append (seq 부여)
 |------|------|------|
 | `ledger` | 복식부기 원장, 멱등 기록, 대사 | ✅ 구현 완료 |
 | `engine` | 매칭 엔진 (오더북, price-time priority) | ✅ 구현 완료 |
+| `wal` | WAL·스냅샷·복구 | ✅ 구현 완료 |
 | `trading` | 엔진↔원장 연결, 주문 처리 | ✅ 구현 완료 |
 | `api` | REST API (WebSocket 은 W5) | ✅ 구현 완료 |
 | `marketdata` | 외부 시세 수집 | 예정 |
@@ -54,13 +55,15 @@ REST 주문 ─→ [명령 큐] ─→ WAL append (seq 부여)
 - [ADR-0004](docs/adr/0004-order-book-data-structure.md) — 호가창은 TreeMap + FIFO 큐
 - [ADR-0005](docs/adr/0005-lock-funds-before-matching.md) — 자금을 먼저 잠그고, 정산은 멱등하게 재시도
 - [ADR-0006](docs/adr/0006-ordered-event-projection.md) — 원장 반영은 전용 단일 스레드가 순서대로
+- [ADR-0007](docs/adr/0007-write-ahead-log.md) — 명령을 WAL 에 먼저 적고, 재생으로 복구
+- [ADR-0008](docs/adr/0008-snapshot-and-checkpoint.md) — 스냅샷으로 재생을 끊고, 체크포인트로 이중 반영을 막는다
 
 ## 실행
 
 요구사항: JDK 21, Docker (통합 테스트가 Testcontainers 로 PostgreSQL 을 띄운다)
 
 ```bash
-./gradlew test                  # 전체 68개 테스트
+./gradlew test                  # 전체 93개 테스트
 ./gradlew :engine:test          # 매칭 엔진만 (Docker 불필요, 1초 이내)
 ./gradlew :ledger:test          # 원장만 (Testcontainers 로 PostgreSQL 기동)
 
@@ -119,6 +122,28 @@ KRW-BTC(priceScale=0, quantityScale=8) 에서 `price=100_000_000`(1억 원), `qu
 곱셈이 `long` 을 넘으면 `Math.multiplyExact` 가 즉시 던진다.
 조용히 잘린 금액이 원장까지 흘러가는 것보다 그 자리에서 멈추는 편이 낫다.
 
+## 죽었다 깨어나도 이어진다
+
+```
+1. 명령을 WAL 에 적는다 (fsync)   ← 엔진에 적용하기 전에
+2. 엔진에 적용한다
+3. 원장에 반영하고 체크포인트를 전진시킨다  ← 한 트랜잭션
+4. 주기적으로 스냅샷을 뜨고 WAL 을 비운다    ← 반영이 따라온 뒤에만
+```
+
+- **적고 나서 죽으면** 재생이 다시 처리하고, **적기 전에 죽으면** 없었던 일이 된다.
+  "응답은 줬는데 기록은 없는" 상태가 만들어지지 않는다
+- **재생해도 원장은 한 번만 움직인다** — 체크포인트 이하의 명령은 반영을 통째로 건너뛴다.
+  원장 분개는 멱등이지만 체결 수량은 "더하기"라서, 이 장치가 없으면 수량이 두 배가 된다
+- **스냅샷은 반영이 따라올 때까지 기다린다** — 먼저 비우면 아직 반영되지 않은 명령이
+  WAL 에서 사라진다. 총액은 멀쩡해 보여서 교차 대사가 아니면 드러나지도 않는다
+- **엔진이 결정론적이라 이게 전부 성립한다** — W2 에서 테스트로 못 박아 둔 성질이다
+
+```bash
+./gradlew :wal:test        # WAL·스냅샷 (Docker 불필요)
+./gradlew :trading:test --tests '*CrashRecovery*'
+```
+
 ## 주문 처리가 보장하는 것
 
 ```
@@ -171,6 +196,6 @@ KRW-BTC(priceScale=0, quantityScale=8) 에서 `price=100_000_000`(1억 원), `qu
 | W1 | 복식부기 원장 ✅ |
 | W2 | 오더북 + 매칭 엔진 (지정가/시장가/IOC/FOK, 부분체결) ✅ |
 | W3 | 엔진↔원장 연결, 주문 API, `client_order_id` 멱등성 ✅ |
-| W4 | WAL + 스냅샷 + 복구, 장애 주입 테스트 |
+| W4 | WAL + 스냅샷 + 복구, 장애 주입 테스트 ✅ |
 | W5 | WebSocket 실시간 피드 (스냅샷 + 델타 + 시퀀스), 유실 복구 |
 | W6 | 부하테스트, 처리량·p99 지연 측정, 문서화 |

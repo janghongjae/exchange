@@ -6,6 +6,7 @@ import com.exchange.ledger.domain.EntryRef;
 import com.exchange.ledger.domain.JournalEntry;
 import com.exchange.ledger.domain.Money;
 
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -20,6 +21,24 @@ public interface LedgerRepository {
 
     /** 계정을 보장하고 내부 id 를 돌려준다. 이미 있으면 기존 id. */
     long ensureAccount(AccountKey key);
+
+    /**
+     * 여러 계정을 한 번에 보장한다. <b>트랜잭션 밖에서</b> 부르는 것을 전제로 한다.
+     *
+     * @return 계정 id 오름차순 목록. 그대로 {@link #lockBalances} 에 넘긴다.
+     */
+    List<Long> ensureAccounts(Collection<AccountKey> keys);
+
+    /**
+     * 잔고 행을 잠근다. <b>진행 중인 트랜잭션 안에서</b> 불러야 한다.
+     * <p>
+     * 여러 분개를 한 트랜잭션에 담을 때 필요하다. 분개마다 잠그면 트랜잭션이 누적해 쥐는
+     * 잠금의 순서가 보장되지 않아 교착이 생긴다. 필요한 행을 미리 오름차순으로 전부 잠가 두면
+     * 어떤 트랜잭션끼리도 순환 대기가 만들어지지 않는다.
+     *
+     * @param accountIdsAscending 반드시 오름차순이어야 한다
+     */
+    void lockBalances(List<Long> accountIdsAscending);
 
     /**
      * 분개를 기록한다. 같은 ref 가 이미 있으면 아무것도 바꾸지 않고

@@ -18,7 +18,6 @@ import com.exchange.trading.port.OrderRepository;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.List;
-import java.util.concurrent.TimeUnit;
 
 /**
  * 주문 접수·취소의 오케스트레이션.
@@ -81,8 +80,8 @@ public final class TradingService {
             return OrderResult.processed(require(order.id()), List.of());
         }
 
-        // 엔진 투입과 원장 반영이 한 파이프라인으로 묶여 있다. 반환 시점에는 원장까지 반영이 끝나 있다.
-        List<EngineEvent> events = engines.require(symbol.id()).submit(now, sequence ->
+        // WAL 기록 → 엔진 투입 → 원장 반영이 한 파이프라인이다. 반환 시점에는 전부 끝나 있다.
+        List<EngineEvent> events = engines.require(symbol.id()).submit(sequence ->
                 new Command.PlaceOrder(sequence, micros(now), order.id(), order.clientOrderId(),
                         order.userId(), order.side(), order.type(), order.timeInForce(),
                         order.price(), order.quantity()));
@@ -104,7 +103,7 @@ public final class TradingService {
         TradingSymbol symbol = symbols.require(order.symbolId());
         Instant now = clock.instant();
 
-        List<EngineEvent> events = engines.require(symbol.id()).submit(now, sequence ->
+        List<EngineEvent> events = engines.require(symbol.id()).submit(sequence ->
                 new Command.CancelOrder(sequence, micros(now), orderId, userId));
 
         return OrderResult.processed(require(orderId), events);
@@ -168,8 +167,7 @@ public final class TradingService {
     }
 
     private static long micros(Instant instant) {
-        return TimeUnit.SECONDS.toMicros(instant.getEpochSecond())
-                + TimeUnit.NANOSECONDS.toMicros(instant.getNano());
+        return Timestamps.toMicros(instant);
     }
 
     public static class OrderNotFoundException extends RuntimeException {

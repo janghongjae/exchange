@@ -19,6 +19,9 @@ import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.web.context.WebApplicationContext;
 
 import javax.sql.DataSource;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
@@ -37,7 +40,10 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * W4 에서 명령을 WAL 에 적고 재생하도록 바꾸면 이 제약이 사라진다.
  */
 @SpringBootTest
-@TestPropertySource(properties = "spring.flyway.enabled=false")
+@TestPropertySource(properties = {
+        "spring.flyway.enabled=false",
+        "exchange.journal.directory=${java.io.tmpdir}/exchange-api-test-journal"
+})
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_EACH_TEST_METHOD)
 class OrderApiTest {
 
@@ -67,6 +73,7 @@ class OrderApiTest {
     @BeforeEach
     void setUp() {
         PostgresSupport.truncateAll();
+        clearJournalDirectory();
         mvc = MockMvcBuilders.webAppContextSetup(context).build();
     }
 
@@ -161,6 +168,21 @@ class OrderApiTest {
     }
 
     // --- 헬퍼 ---
+
+    /** 테스트마다 저널을 비운다. 비우지 않으면 이전 테스트의 호가창이 재생되어 살아난다. */
+    private void clearJournalDirectory() {
+        Path directory = Path.of(System.getProperty("java.io.tmpdir"), "exchange-api-test-journal");
+        if (!Files.isDirectory(directory)) {
+            return;
+        }
+        try (var entries = Files.list(directory)) {
+            for (Path path : entries.toList()) {
+                Files.deleteIfExists(path);
+            }
+        } catch (IOException e) {
+            throw new IllegalStateException("저널 디렉터리를 비우지 못했습니다", e);
+        }
+    }
 
     private JsonNode placeOrder(String user, String clientOrderId, String side,
                                 String price, String quantity) throws Exception {
