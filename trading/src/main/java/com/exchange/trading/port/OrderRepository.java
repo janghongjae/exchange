@@ -28,14 +28,27 @@ public interface OrderRepository {
     /** 엔진이 접수했다. */
     void markOpen(long orderId, long sequence);
 
-    /** 엔진에 들어가지 못했거나 엔진이 거절했다. */
-    void markRejected(long orderId, OrderRejectReason reason, Long sequence);
+    /**
+     * 엔진에 들어가지 못했거나 엔진이 거절했다. {@code NEW} 인 주문에만 적용된다.
+     *
+     * @return 바뀐 주문. 비어 있으면 이미 {@code NEW} 가 아니었다는 뜻이다.
+     *         호출자가 상태를 다시 조회하지 않아도 되도록 갱신 결과를 함께 돌려준다.
+     */
+    Optional<OrderRecord> markRejected(long orderId, OrderRejectReason reason, Long sequence);
 
-    /** 체결을 반영한다. 체결 수량과 소진된 잠금액을 더한다. */
-    void applyFill(long orderId, long filledQuantity, Money lockedUsed);
+    /**
+     * 체결을 반영한다. 체결 수량과 소진된 잠금액을 더한다.
+     *
+     * @return 반영 후의 주문. 잔여 잠금을 풀어야 하는지 바로 판단할 수 있다.
+     */
+    OrderRecord applyFill(long orderId, long filledQuantity, Money lockedUsed);
 
-    /** 주문을 종료 상태로 바꾼다. */
-    void close(long orderId, OrderStatus status);
+    /**
+     * 주문을 종료 상태로 바꾼다.
+     *
+     * @return 바뀐 주문. 비어 있으면 이미 종료 상태였다는 뜻이다.
+     */
+    Optional<OrderRecord> close(long orderId, OrderStatus status);
 
     /**
      * @param created false 면 같은 요청이 이미 처리된 적이 있다는 뜻이다.

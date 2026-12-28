@@ -467,6 +467,12 @@ class ExchangeBenchmark {
             long elapsed = System.nanoTime() - start;
 
             double perOrder = counting.roundTrips() / (double) sampleOrders;
+
+            System.out.println();
+            System.out.println("--- 주문당 DB 왕복 분해 (상위 12개) ---");
+            counting.topStatements(12).forEach(entry -> System.out.printf(
+                    "  %5.2f회  %s%n", entry.getValue() / (double) sampleOrders, entry.getKey()));
+            System.out.println();
             LatencyRecorder latency = new LatencyRecorder();
             latency.record(elapsed / sampleOrders);
 

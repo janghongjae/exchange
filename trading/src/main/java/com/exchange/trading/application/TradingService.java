@@ -76,8 +76,10 @@ public final class TradingService {
         try {
             ledger.lockForOrder(order.userId(), order.lockedTotal(), String.valueOf(order.id()), now);
         } catch (InsufficientFundsException e) {
-            orders.markRejected(order.id(), OrderRejectReason.INSUFFICIENT_FUNDS, null);
-            return OrderResult.processed(require(order.id()), List.of());
+            // 갱신된 주문을 그대로 돌려받는다. 상태를 다시 읽지 않는다.
+            OrderRecord rejected = orders.markRejected(order.id(), OrderRejectReason.INSUFFICIENT_FUNDS, null)
+                    .orElseGet(() -> require(order.id()));
+            return OrderResult.processed(rejected, List.of());
         }
 
         // WAL 기록 → 엔진 투입 → 원장 반영이 한 파이프라인이다. 반환 시점에는 전부 끝나 있다.

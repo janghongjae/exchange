@@ -26,12 +26,13 @@ import java.util.Optional;
 /** PostgreSQL 주문 저장소. */
 public class JdbcOrderRepository implements OrderRepository {
 
-    private static final String SELECT = """
-            SELECT id, client_order_id, user_id, symbol_id, side, type, time_in_force,
-                   price, quantity, filled_quantity, locked_asset, locked_total, locked_used,
-                   status, reject_reason, sequence, created_at, updated_at
-              FROM orders
+    private static final String COLUMNS = """
+            id, client_order_id, user_id, symbol_id, side, type, time_in_force,
+            price, quantity, filled_quantity, locked_asset, locked_total, locked_used,
+            status, reject_reason, sequence, created_at, updated_at
             """;
+
+    private static final String SELECT = "SELECT " + COLUMNS + " FROM orders ";
 
     private final JdbcClient jdbc;
     private final TransactionTemplate tx;
@@ -44,23 +45,24 @@ public class JdbcOrderRepository implements OrderRepository {
     @Override
     public InsertResult insertIfAbsent(NewOrder order) {
         return tx.execute(status -> {
-            Optional<Long> inserted = jdbc.sql("""
+            // RETURNING 으로 만들어진 행을 그대로 받는다. 다시 조회할 필요가 없다.
+            Optional<OrderRecord> inserted = jdbc.sql("""
                             INSERT INTO orders (client_order_id, user_id, symbol_id, side, type,
                                                 time_in_force, price, quantity,
                                                 locked_asset, locked_total, status)
                             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'NEW')
                             ON CONFLICT (user_id, client_order_id) DO NOTHING
-                            RETURNING id
-                            """)
+                            RETURNING
+                        """ + COLUMNS)
                     .params(order.clientOrderId(), order.userId(), order.symbolId(),
                             order.side().name(), order.type().name(), order.timeInForce().name(),
                             order.price(), order.quantity(),
                             order.lockedTotal().asset().code(), order.lockedTotal().amount())
-                    .query(Long.class)
+                    .query(MAPPER)
                     .optional();
 
             if (inserted.isPresent()) {
-                return new InsertResult(require(inserted.get()), true);
+                return new InsertResult(inserted.get(), true);
             }
             OrderRecord existing = findByClientOrderId(order.userId(), order.clientOrderId())
                     .orElseThrow(() -> new IllegalStateException(
@@ -109,20 +111,22 @@ public class JdbcOrderRepository implements OrderRepository {
     }
 
     @Override
-    public void markRejected(long orderId, OrderRejectReason reason, Long sequence) {
-        jdbc.sql("""
+    public Optional<OrderRecord> markRejected(long orderId, OrderRejectReason reason, Long sequence) {
+        return jdbc.sql("""
                         UPDATE orders
                            SET status = 'REJECTED', reject_reason = ?, sequence = COALESCE(?, sequence),
                                updated_at = now()
                          WHERE id = ? AND status = 'NEW'
-                        """)
+                        RETURNING
+                        """ + COLUMNS)
                 .params(reason.name(), sequence, orderId)
-                .update();
+                .query(MAPPER)
+                .optional();
     }
 
     @Override
-    public void applyFill(long orderId, long filledQuantity, Money lockedUsed) {
-        int updated = jdbc.sql("""
+    public OrderRecord applyFill(long orderId, long filledQuantity, Money lockedUsed) {
+        return jdbc.sql("""
                         UPDATE orders
                            SET filled_quantity = filled_quantity + ?,
                                locked_used = locked_used + ?,
@@ -130,26 +134,24 @@ public class JdbcOrderRepository implements OrderRepository {
                                              THEN 'FILLED' ELSE 'PARTIALLY_FILLED' END,
                                updated_at = now()
                          WHERE id = ?
-                        """)
+                        RETURNING
+                        """ + COLUMNS)
                 .params(filledQuantity, lockedUsed.amount(), filledQuantity, orderId)
-                .update();
-        if (updated != 1) {
-            throw new IllegalStateException("체결을 반영할 주문이 없습니다: " + orderId);
-        }
+                .query(MAPPER)
+                .optional()
+                .orElseThrow(() -> new IllegalStateException("체결을 반영할 주문이 없습니다: " + orderId));
     }
 
     @Override
-    public void close(long orderId, OrderStatus status) {
-        jdbc.sql("""
+    public Optional<OrderRecord> close(long orderId, OrderStatus status) {
+        return jdbc.sql("""
                         UPDATE orders SET status = ?, updated_at = now()
                          WHERE id = ? AND status NOT IN ('FILLED', 'CANCELED', 'REJECTED')
-                        """)
+                        RETURNING
+                        """ + COLUMNS)
                 .params(status.name(), orderId)
-                .update();
-    }
-
-    private OrderRecord require(long orderId) {
-        return find(orderId).orElseThrow(() -> new IllegalStateException("주문을 찾을 수 없습니다: " + orderId));
+                .query(MAPPER)
+                .optional();
     }
 
     private static final RowMapper<OrderRecord> MAPPER = JdbcOrderRepository::mapRow;

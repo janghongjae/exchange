@@ -4,17 +4,20 @@
 
 | | 처리량 | p50 | p99 |
 |---|---|---|---|
-| 매칭 엔진 단독 | 2.8M/s | 209 ns | 1.8 µs |
-| 엔진 + WAL (fsync 없음) | 56K/s | 16.7 µs | 33.9 µs |
-| 전체 스택 (DB 포함, 4스레드) | 255/s | 16.2 ms | 35.5 ms |
-| 복구 (50만 명령 재생) | 1.9M/s | — | 262 ms 총 |
+| 매칭 엔진 단독 | 2.5M/s | 250 ns | 2.0 µs |
+| 엔진 + WAL (fsync 없음) | 55K/s | 16.9 µs | 36.4 µs |
+| 전체 스택 (DB 포함, fsync 없음) | 696/s | 5.9 ms | 13.4 ms |
+| 전체 스택 (DB 포함, fsync 매 건) | 283/s | 15.9 ms | 21.7 ms |
+| 복구 (50만 명령 재생) | 2.0M/s | — | 246 ms 총 |
 
 Apple M4 Pro / JDK 21 / PostgreSQL 17(컨테이너), closed loop, 단일 심볼.
-전체 수치는 [docs/benchmarks.md](docs/benchmarks.md), 해석은
-[ADR-0010](docs/adr/0010-where-the-time-goes.md) 에 있다.
+전체 수치는 [docs/benchmarks.md](docs/benchmarks.md).
 
-**읽는 법**: 매칭은 주문 하나의 0.0013% 를 쓴다. 병목은 매칭이 아니라
-**주문당 30.7회의 DB 왕복**이다. 그래서 다음에 할 일은 엔진 최적화가 아니라 왕복 줄이기다.
+**읽는 법**: 매칭은 주문 하나의 0.004% 를 쓴다. 병목은 매칭이 아니었다.
+측정이 가리킨 대로 **DB 왕복을 30.7회 → 11.1회**로 줄여 처리량을 2.6배 올렸고
+([ADR-0011](docs/adr/0011-cutting-database-round-trips.md)),
+이제 남은 벽은 주문마다 거는 `fsync` 하나다 — 이 기계에서 3.99 ms 가 걸린다.
+무엇을 왜 그 순서로 고쳤는지는 [ADR-0010](docs/adr/0010-where-the-time-goes.md) 에 있다.
 
 ```
 REST 주문 ─→ [엔진 스레드] ─→ WAL append (fsync) ─→ 매칭
@@ -74,6 +77,7 @@ REST 주문 ─→ [엔진 스레드] ─→ WAL append (fsync) ─→ 매칭
 - [ADR-0008](docs/adr/0008-snapshot-and-checkpoint.md) — 스냅샷으로 재생을 끊고, 체크포인트로 이중 반영을 막는다
 - [ADR-0009](docs/adr/0009-market-data-feed.md) — 시세는 스냅샷 + 최종 상태 델타, 전용 번호로 유실 감지
 - [ADR-0010](docs/adr/0010-where-the-time-goes.md) — 측정 결과: 병목은 매칭이 아니라 DB 왕복
+- [ADR-0011](docs/adr/0011-cutting-database-round-trips.md) — DB 왕복 30.7회 → 11.1회, 처리량 2.6배
 
 ## 실행
 

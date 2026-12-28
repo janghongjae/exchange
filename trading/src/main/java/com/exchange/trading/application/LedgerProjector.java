@@ -116,12 +116,14 @@ public final class LedgerProjector implements EventProjection {
                     keys.add(AccountKey.feeIncome(symbol.base()));
                     keys.add(AccountKey.feeIncome(symbol.quote()));
                 }
+                // 이벤트가 사용자 id 를 들고 있다. 계정을 알아내려고 주문을 다시 조회할 이유가 없다.
                 case EngineEvent.OrderCanceled canceled ->
-                        orders.find(canceled.orderId())
-                                .ifPresent(order -> addUserAccounts(keys, symbol, order.userId()));
-                case EngineEvent.OrderRejected rejected ->
-                        orders.find(rejected.orderId())
-                                .ifPresent(order -> addUserAccounts(keys, symbol, order.userId()));
+                        addUserAccounts(keys, symbol, canceled.userId());
+                case EngineEvent.OrderRejected rejected -> {
+                    if (touchesLedger(rejected)) {
+                        addUserAccounts(keys, symbol, rejected.userId());
+                    }
+                }
                 case EngineEvent.OrderAccepted ignored -> {
                     // 접수만으로는 원장이 움직이지 않는다.
                 }
@@ -158,18 +160,24 @@ public final class LedgerProjector implements EventProjection {
      * </ul>
      */
     private void onRejected(EngineEvent.OrderRejected rejected, Instant at) {
-        switch (rejected.reason()) {
-            case DUPLICATE_ORDER_ID, ORDER_NOT_FOUND, NOT_ORDER_OWNER -> {
-                // 주문 상태도 자금도 건드리지 않는다.
-            }
-            default -> orders.find(rejected.orderId())
-                    .filter(order -> order.status() == OrderStatus.NEW)
-                    .ifPresent(order -> {
-                        orders.markRejected(order.id(), OrderRejectReason.ENGINE_REJECTED,
-                                rejected.sequence());
-                        releaseResidual(order.id(), at);
-                    });
+        if (!touchesLedger(rejected)) {
+            return;
         }
+        // NEW 일 때만 바뀌고, 바뀐 행을 그대로 돌려받는다. 상태를 확인하려고 먼저 조회하지 않는다.
+        orders.markRejected(rejected.orderId(), OrderRejectReason.ENGINE_REJECTED, rejected.sequence())
+                .ifPresent(order -> releaseResidual(order, at));
+    }
+
+    /** 이 거절이 원장을 움직여야 하는 종류인지. */
+    private boolean touchesLedger(EngineEvent.OrderRejected rejected) {
+        return switch (rejected.reason()) {
+            // 같은 주문이 이미 엔진에 들어가 있다는 뜻이다. 주문은 살아 있으므로 자금을 풀면 안 된다.
+            case DUPLICATE_ORDER_ID -> false;
+            // 취소 명령에 대한 거절이다. 대상 주문의 상태를 건드릴 이유가 없다.
+            case ORDER_NOT_FOUND, NOT_ORDER_OWNER -> false;
+            // 접수 자체가 거부되었다. 잠근 자금을 전부 돌려준다.
+            default -> true;
+        };
     }
 
     private void onTrade(TradingSymbol symbol, EngineEvent.TradeExecuted trade, Instant at) {
@@ -192,22 +200,20 @@ public final class LedgerProjector implements EventProjection {
                 baseAmount, quoteAmount, buyerFee, sellerFee, at));
 
         // 매수자는 기준자산을, 매도자는 기초자산을 잠가 두었다.
-        orders.applyFill(buyerOrderId, trade.quantity(), quoteAmount);
-        orders.applyFill(sellerOrderId, trade.quantity(), baseAmount);
-
-        releaseResidualIfFilled(buyerOrderId, at);
-        releaseResidualIfFilled(sellerOrderId, at);
+        // 갱신된 주문을 그대로 돌려받으므로, 잔여 잠금을 풀어야 하는지 다시 조회하지 않아도 된다.
+        releaseResidualIfFilled(orders.applyFill(buyerOrderId, trade.quantity(), quoteAmount), at);
+        releaseResidualIfFilled(orders.applyFill(sellerOrderId, trade.quantity(), baseAmount), at);
     }
 
     private void onCanceled(EngineEvent.OrderCanceled canceled, Instant at) {
-        orders.close(canceled.orderId(), OrderStatus.CANCELED);
-        releaseResidual(canceled.orderId(), at);
+        orders.close(canceled.orderId(), OrderStatus.CANCELED)
+                .ifPresent(order -> releaseResidual(order, at));
     }
 
-    private void releaseResidualIfFilled(long orderId, Instant at) {
-        orders.find(orderId)
-                .filter(order -> order.status() == OrderStatus.FILLED)
-                .ifPresent(order -> releaseResidual(orderId, at));
+    private void releaseResidualIfFilled(OrderRecord order, Instant at) {
+        if (order.status() == OrderStatus.FILLED) {
+            releaseResidual(order, at);
+        }
     }
 
     /**
@@ -216,13 +222,10 @@ public final class LedgerProjector implements EventProjection {
      * 참조 키가 주문 id 이므로 주문 하나당 해제는 최대 한 번만 일어난다.
      * 여러 경로(체결 완료, 취소, 거절)에서 호출되어도 안전하다.
      */
-    private void releaseResidual(long orderId, Instant at) {
-        OrderRecord order = orders.find(orderId).orElseThrow(
-                () -> new IllegalStateException("주문을 찾을 수 없습니다: " + orderId));
-
+    private void releaseResidual(OrderRecord order, Instant at) {
         Money residual = order.lockedResidual();
         if (residual.isPositive()) {
-            ledger.unlock(order.userId(), residual, String.valueOf(orderId), at);
+            ledger.unlock(order.userId(), residual, String.valueOf(order.id()), at);
         }
     }
 }

@@ -43,7 +43,9 @@ public final class PostgresSupport {
                 CONTAINER.start();
 
                 HikariConfig config = new HikariConfig();
-                config.setJdbcUrl(CONTAINER.getJdbcUrl());
+                // reWriteBatchedInserts: 배치 INSERT 를 하나의 다중 VALUES 문으로 재작성한다.
+                // 운영 설정과 같게 맞춰야 측정값이 의미를 가진다.
+                config.setJdbcUrl(CONTAINER.getJdbcUrl() + "?reWriteBatchedInserts=true");
                 config.setUsername(CONTAINER.getUsername());
                 config.setPassword(CONTAINER.getPassword());
                 config.setMaximumPoolSize(32);

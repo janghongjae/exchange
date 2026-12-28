@@ -2,7 +2,8 @@ spring:
   application:
     name: exchange
   datasource:
-    url: ${DB_URL:jdbc:postgresql://localhost:5432/exchange}
+    # reWriteBatchedInserts: 배치 INSERT 를 하나의 다중 VALUES 문으로 재작성한다
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/exchange?reWriteBatchedInserts=true}
     username: ${DB_USER:exchange}
     password: ${DB_PASSWORD:exchange}
     hikari:
