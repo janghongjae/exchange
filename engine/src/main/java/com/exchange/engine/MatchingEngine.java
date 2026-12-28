@@ -55,6 +55,16 @@ public final class MatchingEngine {
         return engine;
     }
 
+    /**
+     * 마지막 호출 이후 바뀐 호가대를 돌려준다. 실시간 피드가 내보낼 델타다.
+     * <p>
+     * {@link #apply(Command)} 와 짝으로, 같은 스레드에서 매 명령 직후 불러야 한다.
+     * 부르지 않으면 변경 기록이 계속 쌓인다.
+     */
+    public List<BookChange> drainBookChanges() {
+        return book.drainChanges();
+    }
+
     /** 현재 상태를 통째로 내보낸다. 엔진 스레드에서만 호출해야 한다. */
     public EngineSnapshot snapshot() {
         return new EngineSnapshot(symbol.id(), lastSequence, nextTradeId, book.exportOrders());
@@ -188,6 +198,8 @@ public final class MatchingEngine {
                     book.removeFilledHead(level, maker);
                 }
             }
+            // 잔량만 줄어든 경우에도 호가는 바뀌었다. 피드가 알아야 한다.
+            book.markChanged(cmd.side().opposite(), best.getKey());
             book.removeLevelIfEmpty(cmd.side().opposite(), level);
         }
         return remaining;

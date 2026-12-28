@@ -5,7 +5,13 @@ import com.exchange.engine.Command;
 import com.exchange.engine.EngineEvent;
 import com.exchange.engine.EngineSnapshot;
 import com.exchange.engine.MatchingEngine;
+import com.exchange.engine.BookChange;
 import com.exchange.trading.domain.TradingSymbol;
+import com.exchange.trading.marketdata.BookSnapshot;
+import com.exchange.trading.marketdata.BookUpdate;
+import com.exchange.trading.marketdata.MarketDataSubscriber;
+import com.exchange.trading.marketdata.SymbolFeed;
+import com.exchange.trading.marketdata.TradeTick;
 import com.exchange.wal.RecoveredState;
 import com.exchange.wal.SymbolJournal;
 
@@ -50,6 +56,7 @@ public final class SymbolEngine implements AutoCloseable {
     private final TradingSymbol symbol;
     private final EventProjection projection;
     private final SymbolJournal journal;
+    private final SymbolFeed feed;
     private final int snapshotEveryCommands;
     private final ExecutorService engineThread;
     private final ThreadPoolExecutor projectionThread;
@@ -58,6 +65,8 @@ public final class SymbolEngine implements AutoCloseable {
     private MatchingEngine engine;
     private long sequence;
     private int commandsSinceSnapshot;
+    /** 방송된 갱신의 개수. 구독자가 유실을 감지하는 기준이다. */
+    private long publishedUpdates;
 
     private final RecoveredState recovered;
 
@@ -66,6 +75,7 @@ public final class SymbolEngine implements AutoCloseable {
         this.symbol = symbol;
         this.projection = projection;
         this.journal = journal;
+        this.feed = new SymbolFeed(symbol.id());
         this.snapshotEveryCommands = snapshotEveryCommands;
         this.engineThread = singleThread("engine-" + symbol.id());
         this.projectionThread = singleThread("projector-" + symbol.id());
@@ -94,6 +104,9 @@ public final class SymbolEngine implements AutoCloseable {
             Future<?> lastProjection = null;
             for (Command command : state.commands()) {
                 List<EngineEvent> events = engine.apply(command);
+                // 재생 중에는 시세를 내보내지 않는다. 구독자가 없을뿐더러,
+                // 과거의 호가 변화를 지금 일어난 일처럼 보내면 안 된다. 기록만 비운다.
+                engine.drainBookChanges();
                 lastProjection = projectionThread.submit(
                         () -> projection.project(symbol, command, events));
             }
@@ -119,10 +132,16 @@ public final class SymbolEngine implements AutoCloseable {
             sequence = command.sequence();
 
             List<EngineEvent> events = engine.apply(command);
+            List<BookChange> bookChanges = engine.drainBookChanges();
+
             Future<List<EngineEvent>> projected = projectionThread.submit(() -> {
                 projection.project(symbol, command, events);
                 return events;
             });
+
+            // 시세는 원장 반영을 기다리지 않는다. 체결은 이미 확정되었고,
+            // 시장이 그것을 아는 데 DB 왕복을 기다릴 이유가 없다.
+            publish(command.sequence(), bookChanges, tradeTicks(events));
 
             maybeSnapshot();
             return projected;
@@ -153,6 +172,49 @@ public final class SymbolEngine implements AutoCloseable {
             journal.snapshot(snapshot);
             return null;
         }));
+    }
+
+    /** 엔진 스레드에서만 호출된다. 갱신 번호가 방송 순서와 어긋나지 않게 하기 위해서다. */
+    private void publish(long commandSequence, List<BookChange> changes, List<TradeTick> trades) {
+        if (changes.isEmpty() && trades.isEmpty()) {
+            // 호가도 체결도 바뀌지 않았다. 번호를 쓰지 않고 넘어간다.
+            return;
+        }
+        feed.publish(new BookUpdate(symbol.id(), ++publishedUpdates, commandSequence, changes, trades));
+    }
+
+    private static List<TradeTick> tradeTicks(List<EngineEvent> events) {
+        return events.stream()
+                .filter(EngineEvent.TradeExecuted.class::isInstance)
+                .map(EngineEvent.TradeExecuted.class::cast)
+                .map(trade -> new TradeTick(trade.tradeId(), trade.price(), trade.quantity(),
+                        trade.takerSide(), trade.timestamp()))
+                .toList();
+    }
+
+    /**
+     * 시세 구독을 시작한다. 스냅샷을 먼저 받고, 그 이후의 갱신을 이어서 받는다.
+     * <p>
+     * 스냅샷을 뜨는 것과 구독자를 등록하는 것이 <b>엔진 스레드에서 한 번에</b> 일어난다.
+     * 그래서 스냅샷과 갱신 사이에 빈 틈도, 겹침도 생기지 않는다.
+     * <p>
+     * 이 메서드가 돌아오면 스냅샷 전송까지 끝나 있다.
+     */
+    public void subscribe(MarketDataSubscriber subscriber, int maxLevels) {
+        Future<?> delivered = await(engineThread.submit(() -> {
+            BookSnapshot snapshot = new BookSnapshot(
+                    symbol.id(), publishedUpdates, sequence, engine.depth(maxLevels));
+            return feed.subscribe(subscriber, snapshot);
+        }));
+        await(delivered);
+    }
+
+    public void unsubscribe(String subscriberId) {
+        feed.unsubscribe(subscriberId);
+    }
+
+    public SymbolFeed feed() {
+        return feed;
     }
 
     public BookDepth depth(int maxLevels) {
@@ -205,6 +267,7 @@ public final class SymbolEngine implements AutoCloseable {
     public void close() {
         engineThread.shutdown();
         projectionThread.shutdown();
+        feed.close();
         journal.close();
     }
 
@@ -232,6 +295,7 @@ public final class SymbolEngine implements AutoCloseable {
             }
         }
         projectionThread.shutdown();
+        feed.close();
         journal.close();
     }
 }

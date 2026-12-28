@@ -10,6 +10,7 @@ import com.exchange.trading.adapter.jdbc.JdbcOrderRepository;
 import com.exchange.trading.application.AccountService;
 import com.exchange.trading.application.EngineRegistry;
 import com.exchange.trading.application.LedgerProjector;
+import com.exchange.trading.application.MarketDataService;
 import com.exchange.trading.application.TradingService;
 import com.exchange.trading.domain.FeePolicy;
 import com.exchange.trading.domain.SymbolRegistry;
@@ -107,6 +108,11 @@ public class TradingConfiguration {
     public TradingService tradingService(SymbolRegistry symbols, EngineRegistry engines,
                                          OrderRepository orders, LedgerService ledger, Clock clock) {
         return new TradingService(symbols, engines, orders, ledger, clock);
+    }
+
+    @Bean
+    public MarketDataService marketDataService(SymbolRegistry symbols, EngineRegistry engines) {
+        return new MarketDataService(symbols, engines);
     }
 
     @Bean

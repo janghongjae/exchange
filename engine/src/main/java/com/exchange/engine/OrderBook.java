@@ -3,10 +3,12 @@ package com.exchange.engine;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
+import java.util.Set;
 import java.util.TreeMap;
 
 /**
@@ -27,6 +29,10 @@ final class OrderBook {
     private final NavigableMap<Long, PriceLevel> asks = new TreeMap<>();
     private final Map<Long, RestingOrder> byOrderId = new HashMap<>();
 
+    /** 마지막 drain 이후 변한 가격대. 실시간 피드의 델타를 만드는 재료다. */
+    private final Set<Long> changedBidPrices = new HashSet<>();
+    private final Set<Long> changedAskPrices = new HashSet<>();
+
     NavigableMap<Long, PriceLevel> levelsOf(Side side) {
         return side == Side.BUY ? bids : asks;
     }
@@ -36,6 +42,7 @@ final class OrderBook {
                 .computeIfAbsent(order.price(), PriceLevel::new)
                 .add(order);
         byOrderId.put(order.orderId(), order);
+        markChanged(order.side(), order.price());
     }
 
     RestingOrder find(long orderId) {
@@ -57,12 +64,45 @@ final class OrderBook {
             }
         }
         byOrderId.remove(order.orderId());
+        markChanged(order.side(), order.price());
     }
 
     /** 체결로 전량 소진된 maker 를 걷어낸다. */
     void removeFilledHead(PriceLevel level, RestingOrder order) {
         level.pollFilled();
         byOrderId.remove(order.orderId());
+    }
+
+    /** 이 가격대가 바뀌었다고 표시한다. 체결로 잔량만 줄어든 경우 매칭 쪽에서 불러 준다. */
+    void markChanged(Side side, long price) {
+        (side == Side.BUY ? changedBidPrices : changedAskPrices).add(price);
+    }
+
+    /**
+     * 마지막 호출 이후 변한 가격대들의 현재 상태를 돌려주고 기록을 비운다.
+     * <p>
+     * 순서는 가격 오름차순으로 고정한다. 엔진의 결정론이 여기까지 이어져야
+     * 같은 명령 스트림이 같은 델타 스트림을 만든다.
+     */
+    List<BookChange> drainChanges() {
+        if (changedBidPrices.isEmpty() && changedAskPrices.isEmpty()) {
+            return List.of();
+        }
+        List<BookChange> changes = new ArrayList<>(changedBidPrices.size() + changedAskPrices.size());
+        collectChanges(Side.BUY, changedBidPrices, changes);
+        collectChanges(Side.SELL, changedAskPrices, changes);
+        changedBidPrices.clear();
+        changedAskPrices.clear();
+        return changes;
+    }
+
+    private void collectChanges(Side side, Set<Long> prices, List<BookChange> out) {
+        prices.stream().sorted().forEach(price -> {
+            PriceLevel level = levelsOf(side).get(price);
+            out.add(level == null || level.isEmpty()
+                    ? BookChange.removed(side, price)
+                    : new BookChange(side, price, level.totalQuantity(), level.orderCount()));
+        });
     }
 
     void removeLevelIfEmpty(Side side, PriceLevel level) {

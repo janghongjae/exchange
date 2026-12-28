@@ -9,7 +9,7 @@ REST 주문 ─→ [엔진 스레드] ─→ WAL append (fsync) ─→ 매칭
                   │                        ↓                   ↓
                   │                 체결 이벤트 스트림      오더북 델타
                   │                        ↓                   ↓
-                  │              [투영 스레드] 순서 보장    WebSocket (W5)
+                  │              [투영 스레드] 순서 보장   [방송 스레드] WebSocket
                   │                        ↓
                   └── 주기적 스냅샷 ──▶  [원장] PostgreSQL 복식부기
                                         + 투영 체크포인트
@@ -23,7 +23,7 @@ REST 주문 ─→ [엔진 스레드] ─→ WAL append (fsync) ─→ 매칭
 | `engine` | 매칭 엔진 (오더북, price-time priority) | ✅ 구현 완료 |
 | `wal` | WAL·스냅샷·복구 | ✅ 구현 완료 |
 | `trading` | 엔진↔원장 연결, 주문 처리 | ✅ 구현 완료 |
-| `api` | REST API (WebSocket 은 W5) | ✅ 구현 완료 |
+| `api` | REST API + 시세 WebSocket | ✅ 구현 완료 |
 | `marketdata` | 외부 시세 수집 | 예정 |
 | `simulator` | 부하 생성, 불변식 러너 | 예정 |
 
@@ -57,13 +57,14 @@ REST 주문 ─→ [엔진 스레드] ─→ WAL append (fsync) ─→ 매칭
 - [ADR-0006](docs/adr/0006-ordered-event-projection.md) — 원장 반영은 전용 단일 스레드가 순서대로
 - [ADR-0007](docs/adr/0007-write-ahead-log.md) — 명령을 WAL 에 먼저 적고, 재생으로 복구
 - [ADR-0008](docs/adr/0008-snapshot-and-checkpoint.md) — 스냅샷으로 재생을 끊고, 체크포인트로 이중 반영을 막는다
+- [ADR-0009](docs/adr/0009-market-data-feed.md) — 시세는 스냅샷 + 최종 상태 델타, 전용 번호로 유실 감지
 
 ## 실행
 
 요구사항: JDK 21, Docker (통합 테스트가 Testcontainers 로 PostgreSQL 을 띄운다)
 
 ```bash
-./gradlew test                  # 전체 93개 테스트
+./gradlew test                  # 전체 109개 테스트
 ./gradlew :engine:test          # 매칭 엔진만 (Docker 불필요, 1초 이내)
 ./gradlew :ledger:test          # 원장만 (Testcontainers 로 PostgreSQL 기동)
 
@@ -121,6 +122,30 @@ KRW-BTC(priceScale=0, quantityScale=8) 에서 `price=100_000_000`(1억 원), `qu
 
 곱셈이 `long` 을 넘으면 `Math.multiplyExact` 가 즉시 던진다.
 조용히 잘린 금액이 원장까지 흘러가는 것보다 그 자리에서 멈추는 편이 낫다.
+
+## 실시간 시세
+
+```
+구독 → {"type":"subscribe","symbol":"KRW-BTC"}
+     ← {"type":"snapshot","updateId":0,"bids":[...],"asks":[...]}
+     ← {"type":"update","updateId":1,"changes":[...],"trades":[...]}
+     ← {"type":"update","updateId":2,...}
+```
+
+- **델타는 증감이 아니라 최종 상태** — 수량 0 은 그 호가가 사라졌다는 뜻이다.
+  증감으로 보내면 하나만 놓쳐도 영원히 어긋나지만, 최종 상태면 두 번 적용해도 결과가 같다
+- **구독 등록을 방송 큐에 넣는다** — 스냅샷과 갱신 사이의 갭·중복이 구조적으로 생길 수 없다.
+  실시간 피드에서 가장 틀리기 쉬운 지점이다
+- **유실 감지용 번호를 따로 둔다** — 호가를 바꾸지 않은 명령(거절된 FOK 등)도 엔진 시퀀스는
+  소비하므로, 시퀀스를 내보내면 구멍을 유실과 구별할 수 없다. 방송될 때만 1씩 오르는 번호를 쓴다
+- **느린 구독자는 끊는다** — 한 명 때문에 나머지 모두의 시세가 밀리는 쪽이 훨씬 나쁘다
+- **시세는 원장을 기다리지 않는다** — 체결은 엔진이 매칭한 순간 확정된다
+
+```bash
+# 구독해 보기 (websocat 등)
+websocat ws://localhost:8080/ws/market
+{"type":"subscribe","symbol":"KRW-BTC","levels":10}
+```
 
 ## 죽었다 깨어나도 이어진다
 
@@ -197,5 +222,5 @@ KRW-BTC(priceScale=0, quantityScale=8) 에서 `price=100_000_000`(1억 원), `qu
 | W2 | 오더북 + 매칭 엔진 (지정가/시장가/IOC/FOK, 부분체결) ✅ |
 | W3 | 엔진↔원장 연결, 주문 API, `client_order_id` 멱등성 ✅ |
 | W4 | WAL + 스냅샷 + 복구, 장애 주입 테스트 ✅ |
-| W5 | WebSocket 실시간 피드 (스냅샷 + 델타 + 시퀀스), 유실 복구 |
+| W5 | WebSocket 실시간 피드 (스냅샷 + 델타 + 시퀀스), 유실 감지 ✅ |
 | W6 | 부하테스트, 처리량·p99 지연 측정, 문서화 |
