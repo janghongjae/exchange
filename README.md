@@ -20,7 +20,7 @@ REST 주문 ─→ [명령 큐] ─→ WAL append (seq 부여)
 | 모듈 | 내용 | 상태 |
 |------|------|------|
 | `ledger` | 복식부기 원장, 멱등 기록, 대사 | ✅ 구현 완료 |
-| `engine` | 매칭 엔진 (오더북, price-time priority) | 설계 확정, 구현 예정 |
+| `engine` | 매칭 엔진 (오더북, price-time priority) | ✅ 구현 완료 |
 | `api` | REST + WebSocket | 예정 |
 | `marketdata` | 외부 시세 수집 | 예정 |
 | `simulator` | 부하 생성, 불변식 러너 | 예정 |
@@ -33,6 +33,16 @@ REST 주문 ─→ [명령 큐] ─→ WAL append (seq 부여)
 - **기록된 분개는 수정·삭제 불가** — DB 트리거가 막는다. 정정은 역분개로 한다
 - **잔고 캐시 = 원장 도출값** — 대사가 상시 검증한다
 
+## 매칭 엔진이 보장하는 것
+
+- **결정론** — 엔진 안에 시계도 난수도 ID 생성기도 없다. 시각과 식별자는 전부 명령에 실려 들어온다.
+  같은 명령 스트림은 언제 어디서 흘려도 같은 이벤트 스트림을 만든다. W4 의 WAL 재생 복구가 여기에 걸려 있다
+- **가격-시간 우선순위** — 가격은 `TreeMap` 의 정렬이, 시간은 가격대별 FIFO 큐가 보장한다.
+  "먼저 들어온 것을 먼저"라는 비교 로직이 코드에 없으므로 그 로직이 틀릴 일도 없다
+- **체결가는 maker 가격** — 먼저 호가를 제시해 유동성을 공급한 쪽이 자기 가격을 보장받는다
+- **수량 보존** — 체결 + 취소 + 잔량 = 최초 주문 수량. 무작위 8,000개 명령 스트림으로 검증한다
+- **락 없음** — 심볼당 스레드 하나. 동시성 문제를 푸는 대신 생기지 않게 한다
+
 전체 목록과 각각을 검증하는 테스트 위치는 [docs/invariants.md](docs/invariants.md) 에 있다.
 
 ## 설계 결정
@@ -40,20 +50,42 @@ REST 주문 ─→ [명령 큐] ─→ WAL append (seq 부여)
 - [ADR-0001](docs/adr/0001-single-threaded-matching-engine.md) — 매칭 엔진은 심볼당 단일 스레드
 - [ADR-0002](docs/adr/0002-balances-as-derived-cache.md) — 잔고는 원본이 아니라 캐시
 - [ADR-0003](docs/adr/0003-locked-funds-as-separate-accounts.md) — 잠긴 자금은 별도 계정
+- [ADR-0004](docs/adr/0004-order-book-data-structure.md) — 호가창은 TreeMap + FIFO 큐
 
 ## 실행
 
 요구사항: JDK 21, Docker (통합 테스트가 Testcontainers 로 PostgreSQL 을 띄운다)
 
 ```bash
-./gradlew test                  # 전체 테스트
-./gradlew :ledger:test          # 원장만
+./gradlew test                  # 전체 46개 테스트
+./gradlew :engine:test          # 매칭 엔진만 (Docker 불필요, 1초 이내)
+./gradlew :ledger:test          # 원장만 (Testcontainers 로 PostgreSQL 기동)
 docker compose up -d postgres   # 수동 확인용 로컬 DB
 ```
+
+`engine` 모듈은 Spring 을 비롯한 어떤 프레임워크에도 의존하지 않는다.
+JVM 기동이나 컨테이너 없이 테스트가 끝나므로 매칭 로직을 밀리초 단위로 반복 검증할 수 있다.
 
 테스트는 H2 가 아니라 운영과 같은 PostgreSQL 에서 돈다.
 `NUMERIC(38,18)`, `ON CONFLICT`, `FOR UPDATE`, 트리거의 동작이 DB 마다 미묘하게 다르고,
 정작 검증하려는 것이 바로 그 동작들이기 때문이다.
+
+## 엔진 설계 요약
+
+가격과 수량은 `long` 스케일드 정수다. `BigDecimal` 은 원장·API 경계에서만 쓴다.
+객체 할당과 비교 비용이 체결 경로의 지연에 그대로 드러나기 때문이다.
+
+```
+price    = 기초자산 1단위당 기준자산 가격 × 10^priceScale
+quantity = 기초자산 수량 × 10^quantityScale
+체결대금  = price × quantity ÷ 10^quantityScale
+```
+
+KRW-BTC(priceScale=0, quantityScale=8) 에서 `price=100_000_000`(1억 원), `quantity=50_000_000`(0.5 BTC)
+→ 체결대금 `50_000_000` KRW.
+
+곱셈이 `long` 을 넘으면 `Math.multiplyExact` 가 즉시 던진다.
+조용히 잘린 금액이 원장까지 흘러가는 것보다 그 자리에서 멈추는 편이 낫다.
 
 ## 원장 설계 요약
 
@@ -88,7 +120,7 @@ docker compose up -d postgres   # 수동 확인용 로컬 DB
 | 주차 | 내용 |
 |------|------|
 | W1 | 복식부기 원장 ✅ |
-| W2 | 오더북 + 매칭 엔진 (지정가/시장가/IOC/FOK, 부분체결) |
+| W2 | 오더북 + 매칭 엔진 (지정가/시장가/IOC/FOK, 부분체결) ✅ |
 | W3 | 엔진↔원장 연결, 주문 API, `client_order_id` 멱등성 |
 | W4 | WAL + 스냅샷 + 복구, 장애 주입 테스트 |
 | W5 | WebSocket 실시간 피드 (스냅샷 + 델타 + 시퀀스), 유실 복구 |
