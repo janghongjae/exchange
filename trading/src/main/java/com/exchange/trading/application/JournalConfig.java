@@ -21,6 +21,6 @@ public record JournalConfig(Path directory, SyncPolicy syncPolicy, int snapshotE
     }
 
     public static JournalConfig of(Path directory) {
-        return new JournalConfig(directory, SyncPolicy.ALWAYS, 1_000);
+        return new JournalConfig(directory, SyncPolicy.GROUP, 1_000);
     }
 }

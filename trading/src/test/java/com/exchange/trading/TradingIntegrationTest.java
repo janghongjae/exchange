@@ -95,7 +95,7 @@ public abstract class TradingIntegrationTest {
     protected void startTradingStack(EventProjection projection) {
         SymbolRegistry symbols = new SymbolRegistry(List.of(KRW_BTC));
         engines = new EngineRegistry(symbols, projection,
-                new JournalConfig(journalDirectory, SyncPolicy.ALWAYS, snapshotEveryCommands()));
+                new JournalConfig(journalDirectory, syncPolicy(), snapshotEveryCommands()));
         trading = new TradingService(symbols, engines, orders, ledger,
                 Clock.fixed(Instant.parse("2026-12-28T09:00:00Z"), ZoneOffset.UTC));
         crossCheck = new TradingReconciliation(symbols, engines, orders);
@@ -104,6 +104,11 @@ public abstract class TradingIntegrationTest {
     /** 하위 테스트가 스냅샷 주기를 바꿀 수 있게 한다. */
     protected int snapshotEveryCommands() {
         return 1_000;
+    }
+
+    /** 하위 테스트가 WAL 동기화 방식을 바꿀 수 있게 한다. 그룹 커밋도 같은 보장을 지켜야 한다. */
+    protected SyncPolicy syncPolicy() {
+        return SyncPolicy.ALWAYS;
     }
 
     /**

@@ -16,8 +16,9 @@ exchange:
   journal:
     # WAL 과 스냅샷이 놓이는 곳. 이 디렉터리를 잃으면 호가창을 복구할 수 없다.
     directory: ${JOURNAL_DIR:./data/journal}
-    # 운영은 ALWAYS. 레코드마다 fsync 해야 전원 장애에도 주문이 살아남는다.
-    sync-policy: ${JOURNAL_SYNC:ALWAYS}
+    # GROUP: 여러 명령의 fsync 를 묶는다. ALWAYS 와 같은 약속을 지키면서 더 빠르다.
+    # ALWAYS 는 건마다 fsync, NEVER 는 측정·테스트 전용이다.
+    sync-policy: ${JOURNAL_SYNC:GROUP}
     snapshot-every-commands: ${JOURNAL_SNAPSHOT_EVERY:1000}
 
 server:

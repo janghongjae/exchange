@@ -18,7 +18,8 @@ public final class EngineRegistry implements AutoCloseable {
                 SymbolJournal journal = SymbolJournal.open(
                         config.directory(), symbol.id(), config.syncPolicy());
                 engines.put(symbol.id(), new SymbolEngine(
-                        symbol, projection, journal, config.snapshotEveryCommands()));
+                        symbol, projection, journal, config.snapshotEveryCommands(),
+                        config.syncPolicy()));
             }
         } catch (RuntimeException e) {
             // 복구 중 실패했다. 이미 연 저널을 닫지 않으면 파일 핸들이 샌다.

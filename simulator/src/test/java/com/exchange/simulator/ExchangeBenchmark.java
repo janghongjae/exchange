@@ -236,6 +236,17 @@ class ExchangeBenchmark {
     }
 
     /**
+     * 단일 스레드에서는 묶을 상대가 없다. 그룹 커밋이 저부하에서 지연을 늘리지 않는지 확인한다.
+     * 일부러 기다렸다가 묶는 방식이었다면 여기서 지연이 늘었을 것이다.
+     */
+    @Test
+    @Order(6)
+    @DisplayName("엔진 + WAL 파이프라인 — 그룹 커밋, 단일 스레드")
+    void pipelineWithGroupCommitSingleThread() {
+        measurePipeline(SyncPolicy.GROUP, "엔진 + WAL (DB 없음, 그룹 커밋·단일 스레드)", 3_000);
+    }
+
+    /**
      * DB 를 뺀 파이프라인. 엔진 스레드가 WAL 기록까지 직렬로 처리하는 구간만 남긴다.
      * <p>
      * 전체 스택 숫자만 보면 무엇이 병목인지 알 수 없다. 이 측정과 비교해야
@@ -253,7 +264,7 @@ class ExchangeBenchmark {
                      new com.exchange.trading.application.SymbolEngine(
                              BenchmarkSupport.KRW_BTC,
                              (symbol, command, events) -> { /* 원장 반영 없이 파이프라인만 잰다 */ },
-                             journal, Integer.MAX_VALUE)) {
+                             journal, Integer.MAX_VALUE, policy)) {
 
             for (int i = 0; i < 500; i++) {
                 submit(engine, orderId, intents.get(i));
@@ -293,17 +304,53 @@ class ExchangeBenchmark {
     @Order(7)
     @DisplayName("전체 스택 — fsync 켬")
     void fullStackWithFsync() {
-        measureFullStack(SyncPolicy.ALWAYS, "전체 스택 (fsync 매 건)");
+        measureFullStack(SyncPolicy.ALWAYS, STACK_THREADS, "전체 스택 (fsync 매 건, 4스레드)");
     }
 
     @Test
     @Order(8)
-    @DisplayName("전체 스택 — fsync 끔")
-    void fullStackWithoutFsync() {
-        measureFullStack(SyncPolicy.NEVER, "전체 스택 (fsync 없음)");
+    @DisplayName("전체 스택 — 그룹 커밋")
+    void fullStackWithGroupCommit() {
+        measureFullStack(SyncPolicy.GROUP, STACK_THREADS, "전체 스택 (그룹 커밋, 4스레드)");
     }
 
-    private void measureFullStack(SyncPolicy policy, String name) {
+    /**
+     * 그룹 커밋은 동시 요청이 있어야 묶인다. 스레드를 늘리면 묶음이 커져 처리량이 따라 오른다.
+     * 같은 조건에서 건마다 fsync 하는 쪽과 비교해야 효과가 드러난다.
+     */
+    @Test
+    @Order(9)
+    @DisplayName("전체 스택 — 그룹 커밋, 16스레드")
+    void fullStackWithGroupCommitManyThreads() {
+        measureFullStack(SyncPolicy.GROUP, 16, "전체 스택 (그룹 커밋, 16스레드)");
+    }
+
+    @Test
+    @Order(10)
+    @DisplayName("전체 스택 — fsync 켬, 16스레드")
+    void fullStackWithFsyncManyThreads() {
+        measureFullStack(SyncPolicy.ALWAYS, 16, "전체 스택 (fsync 매 건, 16스레드)");
+    }
+
+    @Test
+    @Order(11)
+    @DisplayName("전체 스택 — fsync 끔")
+    void fullStackWithoutFsync() {
+        measureFullStack(SyncPolicy.NEVER, STACK_THREADS, "전체 스택 (fsync 없음, 4스레드)");
+    }
+
+    /**
+     * 내구성을 포기했을 때의 상한. 그룹 커밋이 이 선에 얼마나 가까운지가
+     * "내구성 비용을 얼마나 지웠는가"를 말해 준다.
+     */
+    @Test
+    @Order(11)
+    @DisplayName("전체 스택 — fsync 끔, 16스레드")
+    void fullStackWithoutFsyncManyThreads() {
+        measureFullStack(SyncPolicy.NEVER, 16, "전체 스택 (fsync 없음, 16스레드)");
+    }
+
+    private void measureFullStack(SyncPolicy policy, int threads, String name) {
         DataSource dataSource = PostgresSupport.dataSource();
         PostgresSupport.truncateAll();
 
@@ -332,26 +379,29 @@ class ExchangeBenchmark {
             LatencyRecorder latency = new LatencyRecorder();
             AtomicLong accepted = new AtomicLong();
 
-            runConcurrently(STACK_THREADS, threadIndex ->
+            runConcurrently(threads, threadIndex ->
                     placeOrders(trading, clientOrderId, null, accepted,
                             new OrderFlowGenerator(100L + threadIndex).generateIntents(STACK_WARMUP_PER_THREAD)));
 
             long start = System.nanoTime();
-            runConcurrently(STACK_THREADS, threadIndex ->
+            runConcurrently(threads, threadIndex ->
                     placeOrders(trading, clientOrderId, latency, accepted,
                             new OrderFlowGenerator(200L + threadIndex).generateIntents(STACK_MEASURE_PER_THREAD)));
             long elapsed = System.nanoTime() - start;
 
-            long measured = (long) STACK_THREADS * STACK_MEASURE_PER_THREAD;
+            long measured = (long) threads * STACK_MEASURE_PER_THREAD;
             REPORT.add(BenchmarkResult.named(name)
                     .operations(measured)
                     .elapsedNanos(elapsed)
                     .latency(latency.percentiles())
-                    .note("동시 스레드", String.valueOf(STACK_THREADS))
+                    .note("동시 스레드", String.valueOf(threads))
                     .note("주문 수", "%,d (워밍업 %,d 별도)".formatted(
-                            measured, (long) STACK_THREADS * STACK_WARMUP_PER_THREAD))
-                    .note("포함", "자금 잠금(DB) + WAL" + (policy == SyncPolicy.ALWAYS ? "(fsync)" : "")
-                            + " + 매칭 + 원장 반영(DB) + 체크포인트")
+                            measured, (long) threads * STACK_WARMUP_PER_THREAD))
+                    .note("포함", "자금 잠금(DB) + WAL" + switch (policy) {
+                        case ALWAYS -> "(건마다 fsync)";
+                        case GROUP -> "(그룹 커밋)";
+                        case NEVER -> "";
+                    } + " + 매칭 + 원장 반영(DB) + 체크포인트")
                     .note("주입 방식", "closed loop — 응답을 받아야 다음 주문을 낸다")
                     .build());
 
@@ -426,7 +476,7 @@ class ExchangeBenchmark {
      * 어디를 고칠지 고르려면 이 숫자가 있어야 한다.
      */
     @Test
-    @Order(9)
+    @Order(12)
     @DisplayName("주문당 DB 왕복 횟수")
     void databaseRoundTripsPerOrder() {
         CountingDataSource counting = new CountingDataSource(PostgresSupport.dataSource());

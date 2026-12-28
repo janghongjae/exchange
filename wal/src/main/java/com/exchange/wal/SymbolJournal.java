@@ -82,7 +82,12 @@ public final class SymbolJournal implements AutoCloseable {
         }
     }
 
-    /** 명령을 기록한다. 돌아온 뒤에는 그 명령이 디스크에 있다({@link SyncPolicy#ALWAYS} 기준). */
+    /**
+     * 명령을 기록한다.
+     * <p>
+     * {@link SyncPolicy#ALWAYS} 면 돌아온 시점에 디스크에 있다.
+     * {@link SyncPolicy#GROUP} 이면 파일에 쓰기만 하고, 디스크로 내리는 일은 {@link #sync()} 가 맡는다.
+     */
     public void append(Command command) {
         byte[] payload = CommandCodec.encode(command);
         ByteBuffer buffer = ByteBuffer.allocate(FRAME_BYTES + payload.length);
@@ -100,6 +105,21 @@ public final class SymbolJournal implements AutoCloseable {
             }
         } catch (IOException e) {
             throw new WalException("WAL 기록에 실패했습니다: " + walPath, e);
+        }
+    }
+
+    /**
+     * 지금까지 기록된 내용을 디스크로 내린다. 그룹 커밋에서 동기화 스레드가 부른다.
+     * <p>
+     * {@code append} 와 다른 스레드에서 동시에 불릴 수 있다. {@link java.nio.channels.FileChannel}
+     * 은 여러 스레드가 함께 써도 안전하고, 쓰는 도중에 내려가 마지막 레코드가 잘리더라도
+     * 복구가 CRC 로 걸러 낸다. 잘린 레코드는 아직 "적혔다"고 응답한 적이 없는 명령이다.
+     */
+    public void sync() {
+        try {
+            wal.force(false);
+        } catch (IOException e) {
+            throw new WalException("WAL 동기화에 실패했습니다: " + walPath, e);
         }
     }
 

@@ -4,20 +4,21 @@
 
 | | 처리량 | p50 | p99 |
 |---|---|---|---|
-| 매칭 엔진 단독 | 2.5M/s | 250 ns | 2.0 µs |
-| 엔진 + WAL (fsync 없음) | 55K/s | 16.9 µs | 36.4 µs |
-| 전체 스택 (DB 포함, fsync 없음) | 696/s | 5.9 ms | 13.4 ms |
-| 전체 스택 (DB 포함, fsync 매 건) | 283/s | 15.9 ms | 21.7 ms |
-| 복구 (50만 명령 재생) | 2.0M/s | — | 246 ms 총 |
+| 매칭 엔진 단독 | 2.8M/s | 209 ns | 1.8 µs |
+| 복구 (50만 명령 재생) | 2.1M/s | — | 237 ms 총 |
+| 전체 스택 — 16스레드, 그룹 커밋 | **768/s** | 22.6 ms | 34.2 ms |
+| 전체 스택 — 16스레드, 건마다 fsync | 269/s | 64.2 ms | 85.0 ms |
+| 전체 스택 — 16스레드, 내구성 포기 | 711/s | 24.5 ms | 39.1 ms |
 
 Apple M4 Pro / JDK 21 / PostgreSQL 17(컨테이너), closed loop, 단일 심볼.
 전체 수치는 [docs/benchmarks.md](docs/benchmarks.md).
 
-**읽는 법**: 매칭은 주문 하나의 0.004% 를 쓴다. 병목은 매칭이 아니었다.
-측정이 가리킨 대로 **DB 왕복을 30.7회 → 11.1회**로 줄여 처리량을 2.6배 올렸고
-([ADR-0011](docs/adr/0011-cutting-database-round-trips.md)),
-이제 남은 벽은 주문마다 거는 `fsync` 하나다 — 이 기계에서 3.99 ms 가 걸린다.
-무엇을 왜 그 순서로 고쳤는지는 [ADR-0010](docs/adr/0010-where-the-time-goes.md) 에 있다.
+**읽는 법**: 매칭은 주문 하나의 0.001% 를 쓴다. 병목은 매칭이 아니었다.
+측정이 가리킨 순서대로 두 번 고쳤다 —
+**DB 왕복 30.7회 → 11.1회**([ADR-0011](docs/adr/0011-cutting-database-round-trips.md)),
+그다음 **`fsync` 묶기**([ADR-0012](docs/adr/0012-group-commit.md)).
+결과적으로 그룹 커밋 쪽이 **내구성을 포기한 경우와 같은 속도**가 되었다.
+무엇을 왜 그 순서로 고쳤는지는 [ADR-0010](docs/adr/0010-where-the-time-goes.md) 부터 읽으면 된다.
 
 ```
 REST 주문 ─→ [엔진 스레드] ─→ WAL append (fsync) ─→ 매칭
@@ -78,13 +79,14 @@ REST 주문 ─→ [엔진 스레드] ─→ WAL append (fsync) ─→ 매칭
 - [ADR-0009](docs/adr/0009-market-data-feed.md) — 시세는 스냅샷 + 최종 상태 델타, 전용 번호로 유실 감지
 - [ADR-0010](docs/adr/0010-where-the-time-goes.md) — 측정 결과: 병목은 매칭이 아니라 DB 왕복
 - [ADR-0011](docs/adr/0011-cutting-database-round-trips.md) — DB 왕복 30.7회 → 11.1회, 처리량 2.6배
+- [ADR-0012](docs/adr/0012-group-commit.md) — `fsync` 를 묶어 내구성 비용을 지웠다
 
 ## 실행
 
 요구사항: JDK 21, Docker (통합 테스트가 Testcontainers 로 PostgreSQL 을 띄운다)
 
 ```bash
-./gradlew test                  # 전체 114개 테스트
+./gradlew test                  # 전체 129개 테스트
 ./gradlew :engine:test          # 매칭 엔진만 (Docker 불필요, 1초 이내)
 ./gradlew :ledger:test          # 원장만 (Testcontainers 로 PostgreSQL 기동)
 
@@ -180,6 +182,9 @@ websocat ws://localhost:8080/ws/market
 
 - **적고 나서 죽으면** 재생이 다시 처리하고, **적기 전에 죽으면** 없었던 일이 된다.
   "응답은 줬는데 기록은 없는" 상태가 만들어지지 않는다
+- **`fsync` 는 묶어서 한 번에** — 응답 전에 디스크에 있다는 약속은 그대로다.
+  원장 반영도 시세 방송도 디스크 기록을 기다린다. 기다리지 않으면
+  "원장은 움직였는데 WAL 에는 없는" 명령이 생긴다
 - **재생해도 원장은 한 번만 움직인다** — 체크포인트 이하의 명령은 반영을 통째로 건너뛴다.
   원장 분개는 멱등이지만 체결 수량은 "더하기"라서, 이 장치가 없으면 수량이 두 배가 된다
 - **스냅샷은 반영이 따라올 때까지 기다린다** — 먼저 비우면 아직 반영되지 않은 명령이

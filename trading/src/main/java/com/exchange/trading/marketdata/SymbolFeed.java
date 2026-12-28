@@ -7,6 +7,7 @@ import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.function.LongConsumer;
 
 /**
  * 심볼 하나의 시세 방송.
@@ -31,13 +32,23 @@ import java.util.concurrent.Future;
 public final class SymbolFeed implements AutoCloseable {
 
     private final String symbolId;
+    private final LongConsumer awaitDurable;
     private final ExecutorService broadcastThread;
 
     /** 방송 스레드에서만 접근하므로 동기화하지 않는다. */
     private final Map<String, MarketDataSubscriber> subscribers = new LinkedHashMap<>();
 
     public SymbolFeed(String symbolId) {
+        this(symbolId, sequence -> { /* 내구성 조건 없음 */ });
+    }
+
+    /**
+     * @param awaitDurable 갱신을 내보내기 전에 그 시퀀스가 디스크에 남았는지 기다리는 함수.
+     *                     확정되지 않은 체결을 방송했다가 복구 후 없던 일이 되면 안 되기 때문이다.
+     */
+    public SymbolFeed(String symbolId, LongConsumer awaitDurable) {
         this.symbolId = symbolId;
+        this.awaitDurable = awaitDurable;
         this.broadcastThread = Executors.newSingleThreadExecutor(runnable -> {
             Thread thread = new Thread(runnable, "feed-" + symbolId);
             thread.setDaemon(true);
@@ -69,6 +80,8 @@ public final class SymbolFeed implements AutoCloseable {
             return;
         }
         broadcastThread.execute(() -> {
+            // 아직 디스크에 남지 않은 체결은 방송하지 않는다.
+            awaitDurable.accept(update.sequence());
             for (MarketDataSubscriber subscriber : List.copyOf(subscribers.values())) {
                 deliver(subscriber, () -> subscriber.onUpdate(update));
             }
