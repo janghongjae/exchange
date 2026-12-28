@@ -2,6 +2,20 @@
 
 모의 거래소. 체결은 메모리에서 빠르게, 정합성은 원장에서 엄격하게 — 실제 거래소가 쓰는 구조를 따른다.
 
+| | 처리량 | p50 | p99 |
+|---|---|---|---|
+| 매칭 엔진 단독 | 2.8M/s | 209 ns | 1.8 µs |
+| 엔진 + WAL (fsync 없음) | 56K/s | 16.7 µs | 33.9 µs |
+| 전체 스택 (DB 포함, 4스레드) | 255/s | 16.2 ms | 35.5 ms |
+| 복구 (50만 명령 재생) | 1.9M/s | — | 262 ms 총 |
+
+Apple M4 Pro / JDK 21 / PostgreSQL 17(컨테이너), closed loop, 단일 심볼.
+전체 수치는 [docs/benchmarks.md](docs/benchmarks.md), 해석은
+[ADR-0010](docs/adr/0010-where-the-time-goes.md) 에 있다.
+
+**읽는 법**: 매칭은 주문 하나의 0.0013% 를 쓴다. 병목은 매칭이 아니라
+**주문당 30.7회의 DB 왕복**이다. 그래서 다음에 할 일은 엔진 최적화가 아니라 왕복 줄이기다.
+
 ```
 REST 주문 ─→ [엔진 스레드] ─→ WAL append (fsync) ─→ 매칭
                   │                                  │
@@ -24,6 +38,7 @@ REST 주문 ─→ [엔진 스레드] ─→ WAL append (fsync) ─→ 매칭
 | `wal` | WAL·스냅샷·복구 | ✅ 구현 완료 |
 | `trading` | 엔진↔원장 연결, 주문 처리 | ✅ 구현 완료 |
 | `api` | REST API + 시세 WebSocket | ✅ 구현 완료 |
+| `simulator` | 부하 생성·성능 측정 | ✅ 구현 완료 |
 | `marketdata` | 외부 시세 수집 | 예정 |
 | `simulator` | 부하 생성, 불변식 러너 | 예정 |
 
@@ -58,18 +73,21 @@ REST 주문 ─→ [엔진 스레드] ─→ WAL append (fsync) ─→ 매칭
 - [ADR-0007](docs/adr/0007-write-ahead-log.md) — 명령을 WAL 에 먼저 적고, 재생으로 복구
 - [ADR-0008](docs/adr/0008-snapshot-and-checkpoint.md) — 스냅샷으로 재생을 끊고, 체크포인트로 이중 반영을 막는다
 - [ADR-0009](docs/adr/0009-market-data-feed.md) — 시세는 스냅샷 + 최종 상태 델타, 전용 번호로 유실 감지
+- [ADR-0010](docs/adr/0010-where-the-time-goes.md) — 측정 결과: 병목은 매칭이 아니라 DB 왕복
 
 ## 실행
 
 요구사항: JDK 21, Docker (통합 테스트가 Testcontainers 로 PostgreSQL 을 띄운다)
 
 ```bash
-./gradlew test                  # 전체 109개 테스트
+./gradlew test                  # 전체 114개 테스트
 ./gradlew :engine:test          # 매칭 엔진만 (Docker 불필요, 1초 이내)
 ./gradlew :ledger:test          # 원장만 (Testcontainers 로 PostgreSQL 기동)
 
 docker compose up -d postgres   # 로컬 DB
 ./gradlew :api:bootRun          # http://localhost:8080
+
+./gradlew :simulator:benchmark  # 성능 측정 → docs/benchmarks.md 갱신
 ```
 
 ### 한 번 굴려 보기
@@ -223,4 +241,4 @@ websocat ws://localhost:8080/ws/market
 | W3 | 엔진↔원장 연결, 주문 API, `client_order_id` 멱등성 ✅ |
 | W4 | WAL + 스냅샷 + 복구, 장애 주입 테스트 ✅ |
 | W5 | WebSocket 실시간 피드 (스냅샷 + 델타 + 시퀀스), 유실 감지 ✅ |
-| W6 | 부하테스트, 처리량·p99 지연 측정, 문서화 |
+| W6 | 부하테스트, 처리량·p99 지연 측정, 문서화 ✅ |
