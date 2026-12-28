@@ -21,7 +21,8 @@ REST 주문 ─→ [명령 큐] ─→ WAL append (seq 부여)
 |------|------|------|
 | `ledger` | 복식부기 원장, 멱등 기록, 대사 | ✅ 구현 완료 |
 | `engine` | 매칭 엔진 (오더북, price-time priority) | ✅ 구현 완료 |
-| `api` | REST + WebSocket | 예정 |
+| `trading` | 엔진↔원장 연결, 주문 처리 | ✅ 구현 완료 |
+| `api` | REST API (WebSocket 은 W5) | ✅ 구현 완료 |
 | `marketdata` | 외부 시세 수집 | 예정 |
 | `simulator` | 부하 생성, 불변식 러너 | 예정 |
 
@@ -51,17 +52,48 @@ REST 주문 ─→ [명령 큐] ─→ WAL append (seq 부여)
 - [ADR-0002](docs/adr/0002-balances-as-derived-cache.md) — 잔고는 원본이 아니라 캐시
 - [ADR-0003](docs/adr/0003-locked-funds-as-separate-accounts.md) — 잠긴 자금은 별도 계정
 - [ADR-0004](docs/adr/0004-order-book-data-structure.md) — 호가창은 TreeMap + FIFO 큐
+- [ADR-0005](docs/adr/0005-lock-funds-before-matching.md) — 자금을 먼저 잠그고, 정산은 멱등하게 재시도
+- [ADR-0006](docs/adr/0006-ordered-event-projection.md) — 원장 반영은 전용 단일 스레드가 순서대로
 
 ## 실행
 
 요구사항: JDK 21, Docker (통합 테스트가 Testcontainers 로 PostgreSQL 을 띄운다)
 
 ```bash
-./gradlew test                  # 전체 46개 테스트
+./gradlew test                  # 전체 68개 테스트
 ./gradlew :engine:test          # 매칭 엔진만 (Docker 불필요, 1초 이내)
 ./gradlew :ledger:test          # 원장만 (Testcontainers 로 PostgreSQL 기동)
-docker compose up -d postgres   # 수동 확인용 로컬 DB
+
+docker compose up -d postgres   # 로컬 DB
+./gradlew :api:bootRun          # http://localhost:8080
 ```
+
+### 한 번 굴려 보기
+
+```bash
+curl -XPOST localhost:8080/api/accounts/deposits -H 'X-User-Id: seller' \
+  -H 'Content-Type: application/json' -d '{"asset":"BTC","amount":1,"reference":"d1"}'
+curl -XPOST localhost:8080/api/accounts/deposits -H 'X-User-Id: buyer' \
+  -H 'Content-Type: application/json' -d '{"asset":"KRW","amount":200000000,"reference":"d2"}'
+
+# 1 BTC 를 1억에 매도 호가로 건다 (수량은 사토시, 가격은 원)
+curl -XPOST localhost:8080/api/orders -H 'X-User-Id: seller' \
+  -H 'Content-Type: application/json' \
+  -d '{"clientOrderId":"s1","symbol":"KRW-BTC","side":"SELL","type":"LIMIT",
+       "timeInForce":"GTC","price":100000000,"quantity":100000000}'
+
+curl localhost:8080/api/market/KRW-BTC/depth
+
+# 같은 가격에 매수 → 체결
+curl -XPOST localhost:8080/api/orders -H 'X-User-Id: buyer' \
+  -H 'Content-Type: application/json' \
+  -d '{"clientOrderId":"b1","symbol":"KRW-BTC","side":"BUY","type":"LIMIT",
+       "timeInForce":"GTC","price":100000000,"quantity":100000000}'
+
+curl localhost:8080/api/accounts/balances -H 'X-User-Id: buyer'
+```
+
+같은 `clientOrderId` 로 다시 보내면 주문이 복제되는 대신 `"replay": true` 가 돌아온다.
 
 `engine` 모듈은 Spring 을 비롯한 어떤 프레임워크에도 의존하지 않는다.
 JVM 기동이나 컨테이너 없이 테스트가 끝나므로 매칭 로직을 밀리초 단위로 반복 검증할 수 있다.
@@ -86,6 +118,23 @@ KRW-BTC(priceScale=0, quantityScale=8) 에서 `price=100_000_000`(1억 원), `qu
 
 곱셈이 `long` 을 넘으면 `Math.multiplyExact` 가 즉시 던진다.
 조용히 잘린 금액이 원장까지 흘러가는 것보다 그 자리에서 멈추는 편이 낫다.
+
+## 주문 처리가 보장하는 것
+
+```
+1. 주문 레코드 생성      ← (user_id, client_order_id) 유니크로 중복 요청 차단
+2. 원장에서 자금 잠금     ← 엔진보다 반드시 먼저
+3. 매칭 엔진 투입
+4. 이벤트를 원장·주문에 반영  ← 전용 단일 스레드가 시퀀스 순서대로
+```
+
+- **2번이 3번보다 먼저인 이유** — 체결은 되돌릴 수 없다. 상대방은 이미 자산을 받았기 때문이다.
+  잠금만 되고 중단된 주문은 같은 `clientOrderId` 로 재시도하면 이어서 처리된다
+- **보상 트랜잭션이 없다** — 모든 원장 기록이 멱등이라 실패하면 되돌리는 대신 다시 흘리면 된다.
+  보상 로직은 그 자체로 버그가 나는 코드다
+- **잠긴 돈은 반드시 풀린다** — 지정가 매수가 더 싸게 체결되면 차액이 남는데, 주문이 끝나는 순간 돌려준다.
+  이걸 빠뜨리면 사용자 돈이 영원히 묶인다
+- **반영 순서 = 엔진 처리 순서** — 체결보다 취소가 먼저 반영되면 정산 전 자금까지 풀려 버린다
 
 ## 원장 설계 요약
 
@@ -121,7 +170,7 @@ KRW-BTC(priceScale=0, quantityScale=8) 에서 `price=100_000_000`(1억 원), `qu
 |------|------|
 | W1 | 복식부기 원장 ✅ |
 | W2 | 오더북 + 매칭 엔진 (지정가/시장가/IOC/FOK, 부분체결) ✅ |
-| W3 | 엔진↔원장 연결, 주문 API, `client_order_id` 멱등성 |
+| W3 | 엔진↔원장 연결, 주문 API, `client_order_id` 멱등성 ✅ |
 | W4 | WAL + 스냅샷 + 복구, 장애 주입 테스트 |
 | W5 | WebSocket 실시간 피드 (스냅샷 + 델타 + 시퀀스), 유실 복구 |
 | W6 | 부하테스트, 처리량·p99 지연 측정, 문서화 |
