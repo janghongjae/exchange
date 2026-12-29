@@ -1,9 +1,17 @@
 # exchange — 모의 암호화폐/증권 거래소
 
+[![Java](https://img.shields.io/badge/Java-21-007396?logo=openjdk&logoColor=white)](https://openjdk.org/projects/jdk/21/)
+[![Spring Boot](https://img.shields.io/badge/Spring%20Boot-3.5-6DB33F?logo=springboot&logoColor=white)](https://spring.io/projects/spring-boot)
+[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-17-4169E1?logo=postgresql&logoColor=white)](https://www.postgresql.org/)
+![Tests](https://img.shields.io/badge/tests-130%20passed-brightgreen)
+[![ADR](https://img.shields.io/badge/ADR-13%EA%B1%B4-informational)](docs/adr)
+
 주문 접수부터 매칭·정산·시세 방송·장애 복구까지, 거래소 백엔드의 핵심 경로를 직접 구현했습니다.
 "돌아가는 것"이 아니라 **돈이 틀리지 않는 것**을 목표로 만들었습니다.
 
-`Java 21` `Spring Boot 3.5` `PostgreSQL 17` `Gradle 9` `Testcontainers` `JDBC(직접 SQL)`
+> **https://github.com/janghongjae/exchange**
+
+`Gradle 9` `Testcontainers` `JDBC(직접 SQL)` `HdrHistogram`
 
 ![실시간 호가창](docs/media/orderbook-live.gif)
 
@@ -160,6 +168,9 @@ REST 주문 ─→ [엔진 스레드] ─→ WAL (그룹 커밋) ─→ 매칭
 JDK 21과 Docker만 있으면 됩니다.
 
 ```bash
+git clone https://github.com/janghongjae/exchange.git
+cd exchange
+
 ./gradlew test                  # 전체 130개
 ./gradlew :engine:test          # 매칭 엔진만 — Docker 불필요, 1초 이내
 ./gradlew :simulator:benchmark  # 성능 측정 → docs/benchmarks.md 갱신
