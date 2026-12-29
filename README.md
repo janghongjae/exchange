@@ -5,6 +5,13 @@
 
 `Java 21` `Spring Boot 3.5` `PostgreSQL 17` `Gradle 9` `Testcontainers` `JDBC(직접 SQL)`
 
+![실시간 호가창](docs/media/orderbook-live.gif)
+
+실제로 돌아가는 화면입니다. 브라우저는 WebSocket으로 **스냅샷을 한 번 받고, 그 뒤로는
+바뀐 가격대만** 이어 붙여 호가창을 그립니다. 서버가 매번 호가창 전체를 보내지 않습니다.
+`./gradlew :api:bootRun` 후 [`/demo.html`](api/src/main/resources/static/demo.html) 에서
+직접 확인할 수 있습니다.
+
 | | |
 |---|---|
 | 코드 | main 6,200줄 / test 5,200줄 (125개 파일, 6개 모듈) |
@@ -155,6 +162,7 @@ JDK 21과 Docker만 있으면 됩니다.
 
 docker compose up -d postgres
 ./gradlew :api:bootRun          # http://localhost:8080
+./scripts/demo-traffic.sh 60    # 주문을 흘려 호가창을 움직인다 → /demo.html
 ```
 
 <details>

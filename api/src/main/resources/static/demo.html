@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>exchange — 실시간 호가창</title>
+<style>
+  :root {
+    --bg: #0d1117; --panel: #161b22; --line: #21262d;
+    --text: #e6edf3; --dim: #7d8590;
+    --bid: #26a69a; --bid-bg: rgba(38,166,154,.16);
+    --ask: #ef5350; --ask-bg: rgba(239,83,80,.16);
+    --flash: rgba(255,214,102,.35);
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg); color: var(--text); font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 20px; padding: 22px; min-height: 100vh; display: flex; gap: 18px; align-items: flex-start;
+  }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
+  header {
+    display: flex; align-items: baseline; gap: 16px; padding: 12px 16px;
+    border-bottom: 1px solid var(--line);
+  }
+  header .sym { font-size: 24px; font-weight: 700; letter-spacing: .5px; }
+  header .meta { color: var(--dim); font-size: 16px; }
+  header .live { color: var(--bid); font-size: 16px; }
+  header .live.off { color: var(--ask); }
+
+  #book { width: 700px; }
+  table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+  th {
+    color: var(--dim); font-weight: 500; font-size: 15px; text-align: right;
+    padding: 10px 18px; border-bottom: 1px solid var(--line);
+  }
+  th:first-child { text-align: left; }
+  td { padding: 8px 20px; text-align: right; position: relative; font-variant-numeric: tabular-nums; }
+  td:first-child { text-align: left; }
+  tr.row { position: relative; }
+  /* 수량 막대 */
+  tr.row .bar {
+    position: absolute; right: 0; top: 2px; bottom: 2px; z-index: 0; border-radius: 3px;
+  }
+  tr.ask .bar { background: var(--ask-bg); }
+  tr.bid .bar { background: var(--bid-bg); }
+  tr.row td { position: relative; z-index: 1; }
+  tr.ask .px { color: var(--ask); }
+  tr.bid .px { color: var(--bid); }
+  .qty { color: var(--text); }
+  .cnt { color: var(--dim); font-size: 15px; }
+  @keyframes flash { from { background: var(--flash); } to { background: transparent; } }
+  tr.hit td { animation: flash .55s ease-out; }
+
+  .spread {
+    display: flex; justify-content: center; gap: 10px; padding: 9px 16px;
+    border-top: 1px solid var(--line); border-bottom: 1px solid var(--line);
+    color: var(--dim); font-size: 16px; background: #11161d;
+  }
+  .spread b { color: var(--text); font-weight: 600; }
+
+  #trades { width: 440px; }
+  #trades .t-row { display: flex; justify-content: space-between; padding: 8px 20px; font-variant-numeric: tabular-nums; }
+  #trades .t-row.buy .t-px { color: var(--bid); }
+  #trades .t-row.sell .t-px { color: var(--ask); }
+  #trades .t-qty { color: var(--dim); }
+  #trades .t-row:first-child { animation: flash .55s ease-out; }
+  .empty { color: var(--dim); padding: 14px 16px; font-size: 13px; }
+</style>
+</head>
+<body>
+
+<div class="panel" id="book">
+  <header>
+    <span class="sym" id="symbol">KRW-BTC</span>
+    <span class="live off" id="live">● 연결 중</span>
+    <span class="meta" id="meta">updateId —</span>
+  </header>
+  <table>
+    <thead><tr><th>가격 (KRW)</th><th>수량 (BTC)</th><th style="width:70px">건수</th></tr></thead>
+    <tbody id="asks"></tbody>
+  </table>
+  <div class="spread" id="spread">호가 대기 중</div>
+  <table><tbody id="bids"></tbody></table>
+</div>
+
+<div class="panel" id="trades">
+  <header><span class="sym">체결</span><span class="meta" id="tcount">0건</span></header>
+  <div id="tlist"><div class="empty">아직 체결이 없습니다</div></div>
+</div>
+
+<script>
+const SYMBOL = new URLSearchParams(location.search).get('symbol') || 'KRW-BTC';
+const LEVELS = 13;          // 한쪽에 보여줄 호가 단계
+const SATOSHI = 1e8;       // 수량 스케일
+
+const bids = new Map();    // price -> {quantity, orderCount}
+const asks = new Map();
+const trades = [];
+const touched = new Set(); // 이번 프레임에 바뀐 가격 (하이라이트용)
+
+let expectedUpdateId = -1;
+let lastUpdateId = 0;
+let tradeCount = 0;
+let dirty = false;
+
+const el = id => document.getElementById(id);
+const fmtPrice = p => p.toLocaleString('ko-KR');
+const fmtQty = q => (q / SATOSHI).toFixed(4);
+
+function applyLevels(map, levels) {
+  map.clear();
+  for (const l of levels) map.set(l.price, { quantity: l.quantity, orderCount: l.orderCount });
+}
+
+function applyChange(c) {
+  const map = c.side === 'BUY' ? bids : asks;
+  if (c.quantity === 0) map.delete(c.price);
+  else map.set(c.price, { quantity: c.quantity, orderCount: c.orderCount });
+  touched.add(c.side + ':' + c.price);
+}
+
+function sorted(map, desc) {
+  return [...map.entries()].sort((a, b) => desc ? b[0] - a[0] : a[0] - b[0]);
+}
+
+function renderSide(tbody, rows, cls, maxQty) {
+  tbody.innerHTML = rows.map(([price, lvl]) => {
+    // 선형 비례로 그리면 큰 호가 하나가 나머지를 전부 눌러 버린다.
+    // 제곱근으로 펴면 작은 호가도 보이면서 대소 관계는 유지된다.
+    const pct = maxQty ? Math.max(4, Math.sqrt(lvl.quantity / maxQty) * 100) : 0;
+    const hit = touched.has((cls === 'bid' ? 'BUY' : 'SELL') + ':' + price) ? ' hit' : '';
+    return `<tr class="row ${cls}${hit}">
+      <td class="px">${fmtPrice(price)}<span class="bar" style="width:${pct}%"></span></td>
+      <td class="qty">${fmtQty(lvl.quantity)}</td>
+      <td class="cnt">${lvl.orderCount}</td></tr>`;
+  }).join('');
+}
+
+function render() {
+  dirty = false;
+  const bidRows = sorted(bids, true).slice(0, LEVELS);
+  const askRows = sorted(asks, false).slice(0, LEVELS);
+  const maxQty = Math.max(1, ...bidRows.map(r => r[1].quantity), ...askRows.map(r => r[1].quantity));
+
+  // 매도는 높은 가격이 위로 오도록 뒤집어 그린다
+  renderSide(el('asks'), [...askRows].reverse(), 'ask', maxQty);
+  renderSide(el('bids'), bidRows, 'bid', maxQty);
+
+  const bestBid = bidRows[0]?.[0], bestAsk = askRows[0]?.[0];
+  el('spread').innerHTML = (bestBid && bestAsk)
+    ? `매수 <b>${fmtPrice(bestBid)}</b> · 스프레드 <b>${fmtPrice(bestAsk - bestBid)}</b> · 매도 <b>${fmtPrice(bestAsk)}</b>`
+    : '한쪽 호가만 있습니다';
+  el('meta').textContent = `updateId ${lastUpdateId}`;
+
+  el('tlist').innerHTML = trades.length === 0
+    ? '<div class="empty">아직 체결이 없습니다</div>'
+    : trades.map(t => `<div class="t-row ${t.takerSide === 'BUY' ? 'buy' : 'sell'}">
+        <span class="t-px">${fmtPrice(t.price)}</span>
+        <span class="t-qty">${fmtQty(t.quantity)} BTC</span></div>`).join('');
+  el('tcount').textContent = `${tradeCount}건`;
+  touched.clear();
+}
+
+function schedule() {
+  if (dirty) return;
+  dirty = true;
+  requestAnimationFrame(render);
+}
+
+function connect() {
+  const ws = new WebSocket(`ws://${location.host}/ws/market`);
+
+  ws.onopen = () => {
+    el('live').textContent = '● LIVE';
+    el('live').classList.remove('off');
+    ws.send(JSON.stringify({ type: 'subscribe', symbol: SYMBOL, levels: 40 }));
+  };
+
+  ws.onmessage = ev => {
+    const m = JSON.parse(ev.data);
+    if (m.type === 'snapshot') {
+      applyLevels(bids, m.bids);
+      applyLevels(asks, m.asks);
+      expectedUpdateId = m.updateId + 1;
+      lastUpdateId = m.updateId;
+      el('symbol').textContent = m.symbol;
+    } else if (m.type === 'update') {
+      // 갱신 번호가 건너뛰면 호가창을 버리고 다시 구독해야 한다
+      if (expectedUpdateId >= 0 && m.updateId !== expectedUpdateId) {
+        console.warn('갱신 유실: 기대', expectedUpdateId, '수신', m.updateId);
+        ws.close();
+        return;
+      }
+      expectedUpdateId = m.updateId + 1;
+      lastUpdateId = m.updateId;
+      m.changes.forEach(applyChange);
+      for (const t of m.trades) {
+        trades.unshift(t);
+        tradeCount++;
+      }
+      trades.length = Math.min(trades.length, 18);
+    } else if (m.type === 'error') {
+      el('live').textContent = '● ' + m.error;
+      el('live').classList.add('off');
+      return;
+    }
+    schedule();
+  };
+
+  ws.onclose = () => {
+    el('live').textContent = '● 재연결 중';
+    el('live').classList.add('off');
+    setTimeout(connect, 800);
+  };
+}
+
+connect();
+</script>
+</body>
+</html>
