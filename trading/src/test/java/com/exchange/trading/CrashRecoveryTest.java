@@ -7,6 +7,7 @@ import com.exchange.engine.TimeInForce;
 import com.exchange.ledger.domain.Assets;
 import com.exchange.trading.application.EventProjection;
 import com.exchange.trading.application.OrderResult;
+import com.exchange.trading.application.ProjectedCommand;
 import com.exchange.trading.domain.OrderStatus;
 import com.exchange.trading.domain.TradingSymbol;
 import com.exchange.trading.port.OrderRecord;
@@ -233,11 +234,11 @@ class CrashRecoveryTest extends TradingIntegrationTest {
      */
     private EventProjection failProjectionAfterSequence(long lastGoodSequence) {
         EventProjection delegate = newProjector();
-        return (TradingSymbol symbol, Command command, List<EngineEvent> events) -> {
-            if (command.sequence() > lastGoodSequence) {
+        return (TradingSymbol symbol, List<ProjectedCommand> batch) -> {
+            if (batch.stream().anyMatch(unit -> unit.sequence() > lastGoodSequence)) {
                 throw new IllegalStateException("투영 중단 (장애 주입)");
             }
-            delegate.project(symbol, command, events);
+            delegate.project(symbol, batch);
         };
     }
 }

@@ -263,7 +263,7 @@ class ExchangeBenchmark {
              com.exchange.trading.application.SymbolEngine engine =
                      new com.exchange.trading.application.SymbolEngine(
                              BenchmarkSupport.KRW_BTC,
-                             (symbol, command, events) -> { /* 원장 반영 없이 파이프라인만 잰다 */ },
+                             (symbol, batch) -> { /* 원장 반영 없이 파이프라인만 잰다 */ },
                              journal, Integer.MAX_VALUE, policy)) {
 
             for (int i = 0; i < 500; i++) {

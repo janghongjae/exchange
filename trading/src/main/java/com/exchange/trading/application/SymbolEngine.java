@@ -19,6 +19,8 @@ import com.exchange.wal.SyncPolicy;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
@@ -55,15 +57,17 @@ import java.util.function.LongFunction;
  */
 public final class SymbolEngine implements AutoCloseable {
 
+    /** 한 트랜잭션에 묶을 명령 수의 상한. 너무 크면 잠금을 오래 쥐고, 너무 작으면 묶는 뜻이 없다. */
+    private static final int MAX_PROJECTION_BATCH = 32;
+
     private final TradingSymbol symbol;
-    private final EventProjection projection;
+    private final ProjectionPipeline projection;
     private final SymbolJournal journal;
     /** 그룹 커밋을 쓸 때만 있다. 그 외에는 null 이고 내구성 대기가 필요 없다. */
     private final GroupCommitSyncer syncer;
     private final SymbolFeed feed;
     private final int snapshotEveryCommands;
     private final ExecutorService engineThread;
-    private final ThreadPoolExecutor projectionThread;
 
     /** 아래 세 필드는 엔진 스레드에서만 접근한다. */
     private MatchingEngine engine;
@@ -82,15 +86,15 @@ public final class SymbolEngine implements AutoCloseable {
     public SymbolEngine(TradingSymbol symbol, EventProjection projection,
                         SymbolJournal journal, int snapshotEveryCommands, SyncPolicy syncPolicy) {
         this.symbol = symbol;
-        this.projection = projection;
         this.journal = journal;
         this.syncer = syncPolicy == SyncPolicy.GROUP
                 ? new GroupCommitSyncer(journal, symbol.id())
                 : null;
         this.feed = new SymbolFeed(symbol.id(), this::awaitDurable);
+        this.projection = new ProjectionPipeline(symbol, projection, this::awaitDurable,
+                this::durableSequence, MAX_PROJECTION_BATCH);
         this.snapshotEveryCommands = snapshotEveryCommands;
         this.engineThread = singleThread("engine-" + symbol.id());
-        this.projectionThread = singleThread("projector-" + symbol.id());
         this.recovered = recover();
     }
 
@@ -109,23 +113,25 @@ public final class SymbolEngine implements AutoCloseable {
         return await(engineThread.submit(() -> {
             RecoveredState state = journal.recover();
 
+            // 저널에서 읽어 낸 명령은 정의상 이미 디스크에 있다. 동기화 스레드는 이 프로세스에서
+            // 그것들이 기록되는 것을 보지 못했으므로, 알려 주지 않으면 투영이 영원히 기다린다.
+            if (syncer != null) {
+                syncer.markDurable(state.lastSequence());
+            }
+
             engine = state.findSnapshot()
                     .map(snapshot -> MatchingEngine.restoredFrom(symbol.engine(), snapshot))
                     .orElseGet(() -> new MatchingEngine(symbol.engine()));
 
-            Future<?> lastProjection = null;
             for (Command command : state.commands()) {
                 List<EngineEvent> events = engine.apply(command);
                 // 재생 중에는 시세를 내보내지 않는다. 구독자가 없을뿐더러,
                 // 과거의 호가 변화를 지금 일어난 일처럼 보내면 안 된다. 기록만 비운다.
                 engine.drainBookChanges();
-                lastProjection = projectionThread.submit(
-                        () -> projection.project(symbol, command, events));
+                projection.submit(command, events);
             }
             sequence = engine.lastSequence();
-            if (lastProjection != null) {
-                await(lastProjection);
-            }
+            projection.drain();
             return state;
         }));
     }
@@ -136,7 +142,7 @@ public final class SymbolEngine implements AutoCloseable {
      * @param commandFactory 엔진이 매긴 시퀀스를 받아 명령을 완성하는 함수
      */
     public List<EngineEvent> submit(LongFunction<Command> commandFactory) {
-        Future<Future<List<EngineEvent>>> pipeline = engineThread.submit(() -> {
+        Applied applied = await(engineThread.submit(() -> {
             Command command = commandFactory.apply(sequence + 1);
 
             // 먼저 적는다. 그룹 커밋에서는 파일에 쓰기만 하고 디스크로 내리는 일은 동기화 스레드가 맡는다.
@@ -149,23 +155,37 @@ public final class SymbolEngine implements AutoCloseable {
             List<EngineEvent> events = engine.apply(command);
             List<BookChange> bookChanges = engine.drainBookChanges();
 
-            Future<List<EngineEvent>> projected = projectionThread.submit(() -> {
-                // 원장을 움직이기 전에 명령이 디스크에 남았는지 확인한다.
-                // 이 순서가 뒤바뀌면 "원장은 움직였는데 WAL 에는 없는" 명령이 생기고,
-                // 재시작하면 엔진과 원장이 서로 다른 이야기를 하게 된다.
-                awaitDurable(command.sequence());
-                projection.project(symbol, command, events);
-                return events;
-            });
+            // 원장 반영은 전용 스레드가 묶어서 처리한다. 디스크 기록을 기다리는 것도 그쪽이다.
+            CompletableFuture<Void> projected = projection.submit(command, events);
 
             // 시세는 원장 반영을 기다리지 않는다. 체결은 이미 확정되었고,
             // 시장이 그것을 아는 데 DB 왕복을 기다릴 이유가 없다.
             publish(command.sequence(), bookChanges, tradeTicks(events));
 
             maybeSnapshot();
-            return projected;
-        });
-        return await(await(pipeline));
+            return new Applied(events, projected);
+        }));
+
+        // 원장까지 반영이 끝나야 응답을 돌려준다.
+        awaitProjection(applied.projected());
+        return applied.events();
+    }
+
+    private record Applied(List<EngineEvent> events, CompletableFuture<Void> projected) {
+    }
+
+    private void awaitProjection(CompletableFuture<Void> projected) {
+        try {
+            projected.join();
+        } catch (CompletionException e) {
+            if (e.getCause() instanceof RuntimeException runtime) {
+                throw runtime;
+            }
+            if (e.getCause() instanceof Error error) {
+                throw error;
+            }
+            throw new IllegalStateException("원장 반영에 실패했습니다: " + symbol.id(), e.getCause());
+        }
     }
 
     /** 엔진 스레드에서만 호출된다. */
@@ -176,9 +196,9 @@ public final class SymbolEngine implements AutoCloseable {
         commandsSinceSnapshot = 0;
 
         EngineSnapshot snapshot = engine.snapshot();
-        // 이 시점까지의 투영 작업은 모두 큐에 들어가 있다. 빈 작업 하나를 넣고 기다리면
+        // 이 시점까지의 투영 작업은 모두 큐에 들어가 있다. 큐가 비워질 때까지 기다리면
         // 그 앞의 투영이 전부 끝났다는 뜻이 된다. WAL 을 비워도 잃을 것이 없다.
-        await(projectionThread.submit(() -> null));
+        projection.drain();
         journal.snapshot(snapshot);
         markSnapshotDurable(snapshot.lastSequence());
     }
@@ -198,7 +218,7 @@ public final class SymbolEngine implements AutoCloseable {
         await(engineThread.submit(() -> {
             commandsSinceSnapshot = 0;
             EngineSnapshot snapshot = engine.snapshot();
-            await(projectionThread.submit(() -> null));
+            projection.drain();
             journal.snapshot(snapshot);
             markSnapshotDurable(snapshot.lastSequence());
             return null;
@@ -210,6 +230,11 @@ public final class SymbolEngine implements AutoCloseable {
         if (syncer != null) {
             syncer.awaitDurable(commandSequence);
         }
+    }
+
+    /** 그룹 커밋을 쓰지 않으면 모든 명령이 이미 디스크에 있다. */
+    private long durableSequence() {
+        return syncer == null ? Long.MAX_VALUE : syncer.durableSequence();
     }
 
     /** 엔진 스레드에서만 호출된다. 갱신 번호가 방송 순서와 어긋나지 않게 하기 위해서다. */
@@ -309,8 +334,7 @@ public final class SymbolEngine implements AutoCloseable {
             // 남은 기록을 모두 내려, 내구성을 기다리던 투영 작업이 멈추지 않게 한다.
             syncer.flushPending();
         }
-        projectionThread.shutdown();
-        awaitTermination(projectionThread);
+        projection.close();
         feed.close();
         if (syncer != null) {
             syncer.close();
@@ -348,16 +372,9 @@ public final class SymbolEngine implements AutoCloseable {
         // 투영 스레드는 다르다. DB 트랜잭션 도중에 인터럽트하면 커넥션이 잠금을 쥔 채 남아
         // 다른 스레드가 영원히 기다린다. 실제 프로세스 죽음에서는 커넥션이 끊겨 DB 가 롤백하지만,
         // 같은 JVM 안에서는 그런 일이 일어나지 않는다.
-        // 그래서 실행 중인 반영은 끝까지 두고, 아직 시작하지 않은 것만 버린다.
+        // 그래서 큐에 남아 아직 시작하지 않은 것만 버린다.
         // 복구가 메워야 할 "반영되지 못한 꼬리"는 이것으로 충분히 만들어진다.
-        List<Runnable> pending = new ArrayList<>();
-        projectionThread.getQueue().drainTo(pending);
-        for (Runnable task : pending) {
-            if (task instanceof Future<?> future) {
-                future.cancel(false);
-            }
-        }
-        projectionThread.shutdown();
+        projection.halt("프로세스가 멈췄습니다 (급사 모의)");
         feed.close();
         journal.close();
     }

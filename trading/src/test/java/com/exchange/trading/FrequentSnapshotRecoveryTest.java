@@ -142,7 +142,7 @@ class FrequentSnapshotRecoveryTest extends TradingIntegrationTest {
     private EventProjection blockingProjection(CountDownLatch started, CountDownLatch release) {
         EventProjection delegate = newProjector();
         AtomicBoolean blockedOnce = new AtomicBoolean();
-        return (symbol, command, events) -> {
+        return (symbol, batch) -> {
             if (blockedOnce.compareAndSet(false, true)) {
                 started.countDown();
                 try {
@@ -152,7 +152,7 @@ class FrequentSnapshotRecoveryTest extends TradingIntegrationTest {
                     throw new IllegalStateException(e);
                 }
             }
-            delegate.project(symbol, command, events);
+            delegate.project(symbol, batch);
         };
     }
 

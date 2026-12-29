@@ -23,8 +23,8 @@ import java.time.Instant;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
+import java.util.Map;
 
 /**
  * 엔진 이벤트를 원장 분개와 주문 상태로 옮긴다. 엔진과 원장이 만나는 유일한 지점이다.
@@ -70,32 +70,50 @@ public final class LedgerProjector implements EventProjection {
         this.transaction = new TransactionTemplate(new DataSourceTransactionManager(dataSource));
     }
 
+    /**
+     * 묶음을 하나의 트랜잭션으로 반영한다.
+     * <p>
+     * 트랜잭션 시작·커밋, 잔고 잠금, 체크포인트 전진이 <b>묶음당 한 번</b>이다.
+     * 명령마다 치르던 고정 비용이 묶음 크기만큼 나뉜다.
+     * 묶음 전체가 한 트랜잭션이므로 "일부만 반영되고 체크포인트는 올라간" 상태도 생길 수 없다.
+     */
     @Override
-    public void project(TradingSymbol symbol, Command command, List<EngineEvent> events) {
+    public void project(TradingSymbol symbol, List<ProjectedCommand> batch) {
         long alreadyProjected = projectedSequences.computeIfAbsent(
                 symbol.id(), checkpoints::projectedSequence);
-        if (command.sequence() <= alreadyProjected) {
-            // 재생 중이고 이 명령은 이미 반영이 끝났다.
+
+        // 재생 중이라면 이미 반영이 끝난 앞부분을 통째로 건너뛴다.
+        List<ProjectedCommand> pending = batch.stream()
+                .filter(unit -> unit.sequence() > alreadyProjected)
+                .toList();
+        if (pending.isEmpty()) {
             return;
         }
 
-        Instant at = Timestamps.toInstant(command.timestamp());
-
+        // 묶음 전체가 건드릴 계정의 합집합. 같은 계정이 여러 번 나와도 한 번만 잠근다.
+        Set<AccountKey> keys = new LinkedHashSet<>();
+        for (ProjectedCommand unit : pending) {
+            keys.addAll(accountsTouchedBy(symbol, unit.events()));
+        }
         // 트랜잭션 밖에서 계정을 먼저 만들어 둔다. 트랜잭션이 롤백될 때
         // 존재하지 않는 계정 id 가 캐시에 남는 것을 막기 위해서다.
-        List<Long> accountIds = ledgerRepository.ensureAccounts(accountsTouchedBy(symbol, events));
+        List<Long> accountIds = ledgerRepository.ensureAccounts(keys);
 
+        long lastSequence = pending.getLast().sequence();
         transaction.executeWithoutResult(status -> {
             // 이 트랜잭션이 건드릴 잔고 행을 전부 오름차순으로 먼저 잠근다.
             // 분개마다 잠그면 누적되는 잠금 순서가 보장되지 않아 교착이 난다. 실제로 났었다.
             ledgerRepository.lockBalances(accountIds);
 
-            for (EngineEvent event : events) {
-                apply(symbol, event, at);
+            for (ProjectedCommand unit : pending) {
+                Instant at = Timestamps.toInstant(unit.command().timestamp());
+                for (EngineEvent event : unit.events()) {
+                    apply(symbol, event, at);
+                }
             }
-            checkpoints.advance(symbol.id(), command.sequence());
+            checkpoints.advance(symbol.id(), lastSequence);
         });
-        projectedSequences.put(symbol.id(), command.sequence());
+        projectedSequences.put(symbol.id(), lastSequence);
     }
 
     /**

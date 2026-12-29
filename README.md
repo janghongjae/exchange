@@ -6,9 +6,9 @@
 |---|---|---|---|
 | 매칭 엔진 단독 | 2.8M/s | 209 ns | 1.8 µs |
 | 복구 (50만 명령 재생) | 2.1M/s | — | 237 ms 총 |
-| 전체 스택 — 16스레드, 그룹 커밋 | **768/s** | 22.6 ms | 34.2 ms |
-| 전체 스택 — 16스레드, 건마다 fsync | 269/s | 64.2 ms | 85.0 ms |
-| 전체 스택 — 16스레드, 내구성 포기 | 711/s | 24.5 ms | 39.1 ms |
+| 전체 스택 — 16스레드, 그룹 커밋 | **824/s** | 20.4 ms | 34.4 ms |
+| 전체 스택 — 16스레드, 건마다 fsync | 286/s | 62.6 ms | 76.7 ms |
+| 전체 스택 — 16스레드, 내구성 포기 | 798/s | 20.4 ms | 40.5 ms |
 
 Apple M4 Pro / JDK 21 / PostgreSQL 17(컨테이너), closed loop, 단일 심볼.
 전체 수치는 [docs/benchmarks.md](docs/benchmarks.md).
@@ -18,6 +18,8 @@ Apple M4 Pro / JDK 21 / PostgreSQL 17(컨테이너), closed loop, 단일 심볼.
 **DB 왕복 30.7회 → 11.1회**([ADR-0011](docs/adr/0011-cutting-database-round-trips.md)),
 그다음 **`fsync` 묶기**([ADR-0012](docs/adr/0012-group-commit.md)).
 결과적으로 그룹 커밋 쪽이 **내구성을 포기한 경우와 같은 속도**가 되었다.
+세 번째로 시도한 투영 스레드 병렬화는 **측정으로 기각했다** — 모든 체결이 수수료 계정을
+공유해 이론적 상한이 1.36배였다([ADR-0013](docs/adr/0013-batching-instead-of-parallel-projection.md)).
 무엇을 왜 그 순서로 고쳤는지는 [ADR-0010](docs/adr/0010-where-the-time-goes.md) 부터 읽으면 된다.
 
 ```
@@ -80,13 +82,14 @@ REST 주문 ─→ [엔진 스레드] ─→ WAL append (fsync) ─→ 매칭
 - [ADR-0010](docs/adr/0010-where-the-time-goes.md) — 측정 결과: 병목은 매칭이 아니라 DB 왕복
 - [ADR-0011](docs/adr/0011-cutting-database-round-trips.md) — DB 왕복 30.7회 → 11.1회, 처리량 2.6배
 - [ADR-0012](docs/adr/0012-group-commit.md) — `fsync` 를 묶어 내구성 비용을 지웠다
+- [ADR-0013](docs/adr/0013-batching-instead-of-parallel-projection.md) — 투영은 나누지 않고 묶는다 (병렬화 상한 1.36배)
 
 ## 실행
 
 요구사항: JDK 21, Docker (통합 테스트가 Testcontainers 로 PostgreSQL 을 띄운다)
 
 ```bash
-./gradlew test                  # 전체 129개 테스트
+./gradlew test                  # 전체 130개 테스트
 ./gradlew :engine:test          # 매칭 엔진만 (Docker 불필요, 1초 이내)
 ./gradlew :ledger:test          # 원장만 (Testcontainers 로 PostgreSQL 기동)
 

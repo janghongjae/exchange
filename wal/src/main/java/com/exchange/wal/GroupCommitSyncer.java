@@ -60,6 +60,13 @@ public final class GroupCommitSyncer implements AutoCloseable {
         }
     }
 
+    /** 지금까지 디스크에 내려간 최대 번호. 기다리지 않고 현재 상태만 본다. */
+    public long durableSequence() {
+        synchronized (lock) {
+            return lastSynced;
+        }
+    }
+
     /** 그 번호까지 디스크에 내려갈 때까지 기다린다. */
     public void awaitDurable(long sequence) {
         synchronized (lock) {
