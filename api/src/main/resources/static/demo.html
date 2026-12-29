@@ -14,7 +14,7 @@
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
     background: var(--bg); color: var(--text); font-family: ui-monospace, "SF Mono", Menlo, monospace;
-    font-size: 20px; padding: 22px; min-height: 100vh; display: flex; gap: 18px; align-items: flex-start;
+    font-size: 19px; padding: 20px; min-height: 100vh; display: flex; gap: 18px; align-items: flex-start;
   }
   .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
   header {
@@ -33,7 +33,7 @@
     padding: 10px 18px; border-bottom: 1px solid var(--line);
   }
   th:first-child { text-align: left; }
-  td { padding: 8px 20px; text-align: right; position: relative; font-variant-numeric: tabular-nums; }
+  td { padding: 7px 20px; text-align: right; position: relative; font-variant-numeric: tabular-nums; }
   td:first-child { text-align: left; }
   tr.row { position: relative; }
   /* 수량 막대 */
@@ -58,7 +58,16 @@
   .spread b { color: var(--text); font-weight: 600; }
 
   #trades { width: 440px; }
-  #trades .t-row { display: flex; justify-content: space-between; padding: 8px 20px; font-variant-numeric: tabular-nums; }
+  #trades .t-row {
+    display: flex; justify-content: space-between; padding: 7px 20px;
+    font-variant-numeric: tabular-nums; position: relative;
+  }
+  #trades .t-row .t-bar { position: absolute; left: 0; top: 2px; bottom: 2px; z-index: 0; border-radius: 3px; }
+  #trades .t-row.buy .t-bar { background: var(--bid-bg); }
+  #trades .t-row.sell .t-bar { background: var(--ask-bg); }
+  #trades .t-row > span { position: relative; z-index: 1; }
+  #trades .t-row.big { font-weight: 700; }
+  #trades .t-row.big .t-qty { color: var(--text); }
   #trades .t-row.buy .t-px { color: var(--bid); }
   #trades .t-row.sell .t-px { color: var(--ask); }
   #trades .t-qty { color: var(--dim); }
@@ -89,7 +98,7 @@
 
 <script>
 const SYMBOL = new URLSearchParams(location.search).get('symbol') || 'KRW-BTC';
-const LEVELS = 13;          // 한쪽에 보여줄 호가 단계
+const LEVELS = 8;          // 한쪽에 보여줄 호가 단계
 const SATOSHI = 1e8;       // 수량 스케일
 
 const bids = new Map();    // price -> {quantity, orderCount}
@@ -151,11 +160,18 @@ function render() {
     : '한쪽 호가만 있습니다';
   el('meta').textContent = `updateId ${lastUpdateId}`;
 
+  // 체결 수량에 비례한 배경 바. 여러 호가를 한 번에 쓸어 담은 큰 체결이 한눈에 보인다.
+  const maxTrade = Math.max(1, ...trades.map(t => t.quantity));
   el('tlist').innerHTML = trades.length === 0
     ? '<div class="empty">아직 체결이 없습니다</div>'
-    : trades.map(t => `<div class="t-row ${t.takerSide === 'BUY' ? 'buy' : 'sell'}">
-        <span class="t-px">${fmtPrice(t.price)}</span>
-        <span class="t-qty">${fmtQty(t.quantity)} BTC</span></div>`).join('');
+    : trades.map(t => {
+        const w = Math.max(4, Math.sqrt(t.quantity / maxTrade) * 100);
+        const big = t.quantity >= SATOSHI ? ' big' : '';
+        return `<div class="t-row ${t.takerSide === 'BUY' ? 'buy' : 'sell'}${big}">
+          <span class="t-bar" style="width:${w}%"></span>
+          <span class="t-px">${fmtPrice(t.price)}</span>
+          <span class="t-qty">${fmtQty(t.quantity)} BTC</span></div>`;
+      }).join('');
   el('tcount').textContent = `${tradeCount}건`;
   touched.clear();
 }
@@ -197,7 +213,7 @@ function connect() {
         trades.unshift(t);
         tradeCount++;
       }
-      trades.length = Math.min(trades.length, 18);
+      trades.length = Math.min(trades.length, 17);
     } else if (m.type === 'error') {
       el('live').textContent = '● ' + m.error;
       el('live').classList.add('off');

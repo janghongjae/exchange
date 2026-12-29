@@ -7,8 +7,12 @@
 
 ![실시간 호가창](docs/media/orderbook-live.gif)
 
-실제로 돌아가는 화면입니다. 브라우저는 WebSocket으로 **스냅샷을 한 번 받고, 그 뒤로는
-바뀐 가격대만** 이어 붙여 호가창을 그립니다. 서버가 매번 호가창 전체를 보내지 않습니다.
+실제로 돌아가는 화면입니다. 몇 초마다 **6~12 BTC짜리 주문이 반대편 호가 서너 단계를
+한 번에 쓸어 담습니다** — 체결 목록에 가격이 계단처럼 찍히는 구간이 그것입니다.
+(초록은 매수가 매도벽을, 빨강은 매도가 매수벽을 먹은 체결)
+
+브라우저는 WebSocket으로 **스냅샷을 한 번 받고, 그 뒤로는 바뀐 가격대만** 이어 붙여
+호가창을 그립니다. 서버가 매번 호가창 전체를 보내지 않습니다.
 `./gradlew :api:bootRun` 후 [`/demo.html`](api/src/main/resources/static/demo.html) 에서
 직접 확인할 수 있습니다.
 
@@ -163,6 +167,7 @@ JDK 21과 Docker만 있으면 됩니다.
 docker compose up -d postgres
 ./gradlew :api:bootRun          # http://localhost:8080
 ./scripts/demo-traffic.sh 60    # 주문을 흘려 호가창을 움직인다 → /demo.html
+./scripts/demo-sweep.sh 60      # 대량 주문으로 여러 호가를 쓸어 담는다
 ```
 
 <details>
