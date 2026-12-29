@@ -12,6 +12,9 @@ dependencies {
 
     implementation("org.springframework.boot:spring-boot-starter-web")
     implementation("org.springframework.boot:spring-boot-starter-websocket")
+    // /swagger-ui.html 과 /v3/api-docs 를 띄운다. 2.x 계열이 Spring Boot 3 용이다 —
+    // 3.x 는 Boot 4 용이라 RestTemplateBuilder 를 찾지 못한다. 정본 문서는 docs/api.md 다.
+    implementation("org.springdoc:springdoc-openapi-starter-webmvc-ui:2.10.3")
     implementation("org.springframework.boot:spring-boot-starter-jdbc")
     implementation("org.flywaydb:flyway-core")
     runtimeOnly("org.flywaydb:flyway-database-postgresql")

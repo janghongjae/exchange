@@ -21,6 +21,11 @@ exchange:
     sync-policy: ${JOURNAL_SYNC:GROUP}
     snapshot-every-commands: ${JOURNAL_SNAPSHOT_EVERY:1000}
 
+springdoc:
+  swagger-ui:
+    path: /swagger-ui.html
+    operations-sorter: method
+
 server:
   port: ${PORT:8080}
 

@@ -165,7 +165,7 @@ JDK 21과 Docker만 있으면 됩니다.
 ./gradlew :simulator:benchmark  # 성능 측정 → docs/benchmarks.md 갱신
 
 docker compose up -d postgres
-./gradlew :api:bootRun          # http://localhost:8080
+./gradlew :api:bootRun          # http://localhost:8080 (API 문서: /swagger-ui.html)
 ./scripts/demo-traffic.sh 60    # 주문을 흘려 호가창을 움직인다 → /demo.html
 ./scripts/demo-sweep.sh 60      # 대량 주문으로 여러 호가를 쓸어 담는다
 ```
@@ -232,9 +232,13 @@ curl localhost:8080/api/accounts/balances -H 'X-User-Id: buyer'
 
 | 문서 | 내용 |
 |------|------|
+| [docs/api.md](docs/api.md) | API 레퍼런스 — 엔드포인트, 요청/응답, 오류 코드, WebSocket 프로토콜 |
+| [docs/operations.md](docs/operations.md) | 운영 매뉴얼 — 설정값, 감시 항목, 장애 대응, 하면 안 되는 것 |
 | [docs/adr](docs/adr) | 설계 결정 13건. **왜 그렇게 했는지와 무엇을 포기했는지** |
 | [docs/invariants.md](docs/invariants.md) | 보장하는 불변식 46개 ↔ 검증 테스트 대응표 |
 | [docs/benchmarks.md](docs/benchmarks.md) | 성능 측정 전체 수치 (자동 생성) |
+
+실행 중에는 `/swagger-ui.html` 에서 API 를 직접 호출해 볼 수 있다.
 
 커밋 9개가 개발 순서 그대로 남아 있습니다 — 복식부기 원장 → 매칭 엔진 → 엔진·원장 연결 →
 WAL 복구 → 실시간 시세 → 성능 측정 → 최적화 3회.
